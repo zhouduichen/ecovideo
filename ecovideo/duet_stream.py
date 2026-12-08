@@ -4,11 +4,12 @@ import argparse
 import hashlib
 import json
 import math
+from pathlib import Path
 from queue import Empty, Queue
 import socket
 from struct import Struct
 from threading import Lock, Thread, Timer
-from time import monotonic
+from time import monotonic, sleep
 
 from .latentduet import decode_residual, encode_residual
 from .run import parse_args, write_video
@@ -237,15 +238,34 @@ def play_stream(channel, backend, config, deadline_seconds, log):
     return history
 
 
+def wait_for_cloud(log_path, timeout):
+    deadline = monotonic() + timeout
+    while (remaining := deadline - monotonic()) > 0:
+        if log_path.is_file():
+            for line in log_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if event.get("event") == "listening":
+                    return event["port"]
+        sleep(min(1, remaining))
+    raise TimeoutError(f"Cloud did not publish a listening endpoint to {log_path}")
+
+
 def main():
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--role", choices=("edge", "cloud"), required=True)
     parser.add_argument("--address", required=True)
-    parser.add_argument("--port", type=int, required=True)
+    endpoint = parser.add_mutually_exclusive_group(required=True)
+    endpoint.add_argument("--port", type=int)
+    endpoint.add_argument("--wait-for-cloud", type=Path, metavar="STREAM_LOG")
     parser.add_argument("--deadline", type=float, default=12.0)
     parser.add_argument("--socket-timeout", type=float, default=900.0)
     parser.add_argument("--delay-chunk", action="append", default=[], metavar="CHUNK=SECONDS")
     options, remaining = parser.parse_known_args()
+    if options.wait_for_cloud is not None and options.role != "edge":
+        parser.error("--wait-for-cloud requires the edge role")
     args = parse_args(remaining, require_workflow=False)
     delays = {int(index): float(seconds) for index, seconds in (value.split("=", 1) for value in options.delay_chunk)}
     if not math.isfinite(args.duet_quantization) or args.duet_quantization < 0:
@@ -274,9 +294,8 @@ def main():
         roles = ("small", "large") if options.role == "cloud" else ("small",)
         for role in roles:
             generate_role(backend, role, 0, (), args.prompt)
-        address = (options.address, options.port)
         if options.role == "cloud":
-            with socket.create_server(address) as listener:
+            with socket.create_server((options.address, options.port)) as listener:
                 listener.settimeout(options.socket_timeout)
                 log({"event": "listening", "address": options.address, "port": listener.getsockname()[1]})
                 connection, _ = listener.accept()
@@ -285,7 +304,12 @@ def main():
                     serve_stream(Channel(connection), backend, config, log, delays=delays, drops=args.duet_drop_chunk)
         else:
             try:
-                connection = socket.create_connection(address, timeout=min(options.deadline, options.socket_timeout))
+                port = options.port
+                if options.wait_for_cloud is not None:
+                    log({"event": "waiting_for_cloud", "stream_log": str(options.wait_for_cloud)})
+                    port = wait_for_cloud(options.wait_for_cloud, options.socket_timeout)
+                connection = socket.create_connection((options.address, port),
+                                                      timeout=min(options.deadline, options.socket_timeout))
             except OSError:
                 history = play_stream(None, backend, config, options.deadline, log)
             else:

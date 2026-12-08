@@ -45,6 +45,9 @@ it checks automatic routing and an all-refine run to verify the step schedule.
 cloud` or `--role edge`, `--address`, and `--port`. Run the cloud first, then
 start the edge with the same seed, prompt, chunk count, context, and
 quantization. `--deadline` sets the edge's correction window in seconds.
+With shared storage, start both roles together using `--port 0` on the cloud
+and `--wait-for-cloud` with the new cloud `stream.jsonl` path on the edge.
+The edge loads its model while the cloud prepares its listening endpoint.
 Use `--delay-chunk 1=30` and `--duet-drop-chunk 2` on the cloud to exercise late
 delivery and loss. The two `stream.jsonl` files record the chosen latent's
 history fingerprint per chunk. The cloud replays base small-model fallback,
