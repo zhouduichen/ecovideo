@@ -1,0 +1,112 @@
+import socket
+from concurrent.futures import ThreadPoolExecutor
+import unittest
+
+import torch
+
+from ecovideo.duet_stream import Channel, play_stream, serve_stream
+from ecovideo.specwm import SpecWM
+
+
+class Session:
+    def __init__(self, value):
+        self.value = value
+
+    def sigma(self, step):
+        return (1.0, 0.9375, 0.833333, 0.625)[step]
+
+    def noise(self, step):
+        return torch.zeros((1, 1, 1, 4, 4))
+
+    def predict(self, noisy, step):
+        return torch.full_like(noisy, self.value + step)
+
+    def renoise(self, clean, step):
+        return clean.clone()
+
+
+class Backend:
+    def open(self, role, index, history, prompt):
+        prefix = history[-1].flatten()[0].item() if history else 0
+        return Session(prefix + index + len(prompt) + (5 if role == "large" else 0))
+
+
+class WorkflowStateTest(unittest.TestCase):
+    def test_lookahead_preserves_only_the_accepted_history(self):
+        prompts = ("first", "different", "different")
+        for route in ("accept", "refine", "reject"):
+            with self.subTest(route=route):
+                serial, overlap = SpecWM(forced=route), SpecWM(forced=route, overlap=True)
+                expected_history, history = [], []
+                try:
+                    for index, prompt in enumerate(prompts):
+                        expected, _ = serial.generate_chunk(Backend(), index, expected_history, prompt)
+                        next_prompt = prompts[index + 1] if index + 1 < len(prompts) else None
+                        latent, log = overlap.generate_chunk(Backend(), index, history, prompt, next_prompt=next_prompt)
+                        self.assertTrue(torch.equal(latent, expected))
+                        self.assertEqual(log["draft_reused"], index > 0 and route == "accept")
+                        if next_prompt is not None:
+                            self.assertEqual(log["lookahead"], "retained" if route == "accept" else "discarded")
+                        expected_history.append(expected)
+                        history.append(latent)
+                finally:
+                    overlap.close()
+
+    def test_burst_fallback_replays_commits_after_rejected_lookahead(self):
+        serial = SpecWM(threshold=0.01, reject_threshold=0.02)
+        overlap = SpecWM(threshold=0.01, reject_threshold=0.02, overlap=True)
+        histories = ([], [])
+        routes = []
+        try:
+            for index in range(7):
+                draft, _ = serial.generate_chunk(Backend(), index, histories[0], "scene")
+                chosen, log = overlap.generate_chunk(Backend(), index, histories[1], "scene", next_prompt="scene")
+                self.assertTrue(torch.equal(chosen, draft))
+                self.assertFalse(log.get("draft_reused", False))
+                routes.append(log["route"])
+                histories[0].append(draft)
+                histories[1].append(chosen)
+        finally:
+            overlap.close()
+        self.assertEqual(routes, ["reject", "reject"] + ["target-only"] * 4 + ["reject"])
+
+    def test_late_and_dropped_corrections_recover_the_same_history(self):
+        config = {"prompt": "scene", "chunks": 4, "seed": 42, "context_frames": 3, "quantization": 0.1}
+        edge_trace, cloud_trace = [], []
+        edge, cloud = socket.socketpair()
+        with edge, cloud, ThreadPoolExecutor(max_workers=1) as pool:
+            edge.settimeout(8)
+            cloud.settimeout(8)
+            task = pool.submit(serve_stream, Channel(cloud), Backend(), config, cloud_trace.append,
+                               delays={1: 1.0}, drops={2})
+            edge_history = play_stream(Channel(edge), Backend(), config, 0.5, edge_trace.append)
+            cloud_history = task.result(timeout=8)
+        self.assertEqual([row["route"] for row in cloud_trace], ["corrected", "fallback", "fallback", "corrected"])
+        self.assertEqual([row["chunk"] for row in edge_trace if row.get("event") == "discarded"], [1])
+        self.assertEqual(edge_trace[-1]["event"], "shared_history_verified")
+        self.assertTrue(all(torch.equal(edge, cloud) for edge, cloud in zip(edge_history, cloud_history)))
+
+    def test_connection_loss_finishes_the_edge_stream(self):
+        config = {"prompt": "scene", "chunks": 3, "seed": 42, "context_frames": 3, "quantization": 0.1}
+        trace = []
+        edge, cloud = socket.socketpair()
+
+        def drop_connection():
+            with cloud:
+                peer = Channel(cloud)
+                self.assertEqual(peer.receive()[0]["kind"], "hello")
+                peer.send({"kind": "ready"})
+                self.assertEqual(peer.receive()[0]["kind"], "request")
+
+        with edge, ThreadPoolExecutor(max_workers=1) as pool:
+            edge.settimeout(8)
+            task = pool.submit(drop_connection)
+            history = play_stream(Channel(edge), Backend(), config, 0.5, trace.append)
+            task.result(timeout=8)
+        self.assertEqual(len(history), 3)
+        self.assertEqual([row["route"] for row in trace if "route" in row], ["fallback"] * 3)
+        self.assertEqual(trace[-1]["event"], "local_history_complete")
+
+
+if __name__ == "__main__":
+    unittest.main()

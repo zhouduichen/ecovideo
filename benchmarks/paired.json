@@ -1,0 +1,28 @@
+{
+  "calibration_seed": 17,
+  "seeds": [42, 43],
+  "calibration": [
+    "A red paper kite tumbles in gusts above a grassy hill. The camera pans from the string up to the kite.",
+    "A baker dusts flour over a wooden table and kneads bread dough in daylight.",
+    "A heron stands in a shallow pond before slowly taking flight past the reeds.",
+    "A silver commuter train passes a station platform in the rain. A stationary camera watches it approach.",
+    "A teal pottery cup rotates on a turntable under soft studio lighting.",
+    "Two cyclists ride along a path lined with yellow autumn trees. The camera follows from behind.",
+    "Wind sends ripples across a sand dune as the camera glides low above the ridge.",
+    "A person in a blue coat opens an umbrella while walking past a row of brick houses."
+  ],
+  "evaluation": [
+    {"prompt": "A black and white border collie runs along a shallow stream in an autumn forest, splashing water as the camera tracks smoothly alongside it."},
+    {"prompt": "A yellow taxi and a red bus travel side by side through a sunlit city intersection. The camera follows from street level."},
+    {"prompt": "Three glass marbles of different colors roll down a wooden ramp and scatter onto a white table, filmed from above."},
+    {"prompt": "A woman in a red scarf plays a violin under warm stage lighting. The camera slowly moves from her hands to her face."},
+    {"prompt": "An orange sailboat rocks on calm blue water under scattered clouds. The camera drifts across the marina."},
+    {"prompt": "Two horses gallop through an open meadow with tall grass and distant mountains. A wide tracking shot keeps both horses visible."},
+    {"prompt": "A chef in a white apron tosses vegetables in a black wok. Steam rises in a close side view."},
+    {"prompt": "A small delivery robot with a green lid crosses a tiled station hall as people walk around it."},
+    {"prompt": "Four colorful hot air balloons rise from a valley in morning light. The camera gently tilts upward."},
+    {"prompt": "A quiet road curves through a green pine forest under a clear sky. The camera moves slowly along the road.", "switch": {"chunk": 3, "prompt": "The same road and camera movement continue as heavy rain falls and the asphalt darkens."}},
+    {"prompt": "A blue ceramic bowl sits empty on a white kitchen counter. The camera holds a close view.", "switch": {"chunk": 3, "prompt": "Red strawberries fall into the same blue bowl on the white kitchen counter."}},
+    {"prompt": "The camera glides across a harbor at dusk. Boats are moored in front of unlit buildings.", "switch": {"chunk": 4, "prompt": "The camera continues gliding across the same harbor as warm lights switch on along the waterfront."}}
+  ]
+}

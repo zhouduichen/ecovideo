@@ -1,0 +1,13 @@
+diffusers==0.31.0
+transformers==4.54.1
+huggingface-hub==0.34.3
+numpy<2
+easydict
+einops
+ftfy
+imageio
+imageio-ffmpeg
+omegaconf
+safetensors
+sentencepiece
+tqdm
