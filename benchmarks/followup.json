@@ -1,0 +1,16 @@
+{
+  "specwm_timing_cases": ["prompt-02-seed-42", "prompt-05-seed-42", "prompt-06-seed-42", "prompt-10-seed-42"],
+  "bigsmall_long": {
+    "cases": ["prompt-10-seed-42", "prompt-12-seed-42"],
+    "chunks": 12,
+    "switch_chunk": 6
+  },
+  "latentduet": {
+    "case": "prompt-01-seed-42",
+    "chunks": 12,
+    "quantization": 0.1,
+    "deadline_seconds": 20,
+    "delay_seconds": {"2": 35},
+    "drop_chunks": [5, 6]
+  }
+}
