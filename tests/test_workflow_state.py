@@ -139,6 +139,27 @@ class WorkflowStateTest(unittest.TestCase):
         self.assertEqual([row["route"] for row in trace if "route" in row], ["fallback"] * 3)
         self.assertEqual(trace[-1]["event"], "local_history_complete")
 
+    def test_unreachable_cloud_uses_local_generation_from_first_chunk(self):
+        config = {"prompt": "scene", "chunks": 3, "seed": 42, "context_frames": 3, "quantization": 0.1}
+        trace = []
+        history = play_stream(None, Backend(), config, 0.5, trace.append)
+        self.assertEqual(len(history), 3)
+        self.assertEqual(trace[0], {"event": "cloud_disconnected", "current_chunk": 0})
+        self.assertEqual([row["route"] for row in trace if "route" in row], ["fallback"] * 3)
+        self.assertEqual(trace[-1]["event"], "local_history_complete")
+
+    def test_cloud_handshake_timeout_uses_local_generation(self):
+        config = {"prompt": "scene", "chunks": 1, "seed": 42, "context_frames": 3, "quantization": 0.1}
+        trace = []
+        edge, cloud = socket.socketpair()
+        with edge, cloud:
+            edge.settimeout(1)
+            history = play_stream(Channel(edge), Backend(), config, 0.05, trace.append)
+            self.assertEqual(edge.gettimeout(), 1)
+        self.assertEqual(len(history), 1)
+        self.assertEqual(trace[0], {"event": "cloud_disconnected", "current_chunk": 0})
+        self.assertEqual(trace[1]["route"], "fallback")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -152,13 +152,21 @@ def play_stream(channel, backend, config, deadline_seconds, log):
         except (OSError, EOFError, ValueError) as exc:
             arrivals.put(exc)
 
-    try:
-        channel.send({"kind": "hello", "config": config})
-        expect(channel, "ready")
-    except (EOFError, OSError):
+    if channel is None:
         disconnect(0)
     else:
-        Thread(target=receive, daemon=True).start()
+        timeout = channel.sock.gettimeout()
+        handshake_timeout = deadline_seconds if timeout is None else min(timeout, deadline_seconds)
+        channel.sock.settimeout(handshake_timeout)
+        try:
+            channel.send({"kind": "hello", "config": config})
+            expect(channel, "ready")
+        except (EOFError, OSError):
+            disconnect(0)
+        finally:
+            channel.sock.settimeout(timeout)
+        if connected:
+            Thread(target=receive, daemon=True).start()
 
     def take(timeout):
         arrival = arrivals.get(timeout=timeout)
@@ -276,8 +284,14 @@ def main():
                     connection.settimeout(options.socket_timeout)
                     serve_stream(Channel(connection), backend, config, log, delays=delays, drops=args.duet_drop_chunk)
         else:
-            with socket.create_connection(address, timeout=options.socket_timeout) as connection:
-                history = play_stream(Channel(connection), backend, config, options.deadline, log)
+            try:
+                connection = socket.create_connection(address, timeout=min(options.deadline, options.socket_timeout))
+            except OSError:
+                history = play_stream(None, backend, config, options.deadline, log)
+            else:
+                with connection:
+                    connection.settimeout(options.socket_timeout)
+                    history = play_stream(Channel(connection), backend, config, options.deadline, log)
             if not args.skip_video:
                 frames = write_video(args.output / "sample.mp4", backend.decode(history))
                 log({"event": "video_written", "frames": frames})

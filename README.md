@@ -49,9 +49,9 @@ Use `--delay-chunk 1=30` and `--duet-drop-chunk 2` on the cloud to exercise late
 delivery and loss. The two `stream.jsonl` files record the chosen latent's
 history fingerprint per chunk. The cloud replays base small-model fallback,
 verifies each commit, and confirms the final history to the edge.
-If the TCP connection closes, the edge finishes the current video locally and
-records `local_history_complete`. A successful cloud check is recorded as
-`shared_history_verified`.
+If the cloud is unreachable, the handshake expires, or the TCP connection closes,
+the edge finishes the current video locally and records `local_history_complete`.
+A successful cloud check is recorded as `shared_history_verified`.
 
 The dual-host check uses one private TCP session and a deadline per request.
 The same base 1.3B model serves as edge sampler and cloud replica. The shared
