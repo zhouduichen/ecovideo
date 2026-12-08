@@ -26,6 +26,19 @@ def write_csv(path, fields, rows):
     temporary.replace(path)
 
 
+def clustered_deltas(clusters):
+    """Average over prompt-level means and resample prompts with their seed pairs."""
+    groups = [mean(values) for values in clusters.values()]
+    low = high = None
+    if len(groups) > 1:
+        rng = Random(42)
+        draws = [mean(rng.choices(groups, k=len(groups))) for _ in range(2000)]
+        limits = quantiles(draws, n=1000, method="inclusive")
+        low, high = limits[24], limits[974]
+    return {"prompts": len(groups), "pairs": sum(map(len, clusters.values())),
+            "mean_delta": mean(groups), "lower_95": low, "upper_95": high}
+
+
 def paired_rows(results):
     comparisons = [(workflow, "large-only") for workflow in WORKFLOWS if workflow != "large-only"]
     comparisons.extend((("bigsmall", "bigsmall-fast"), ("specwm", "small-only")))
@@ -38,16 +51,7 @@ def paired_rows(results):
                     clusters[case.rsplit("-seed-", 1)[0]].append(current - baseline)
             if not clusters:
                 continue
-            groups = [mean(values) for values in clusters.values()]
-            low = high = None
-            if len(groups) > 1:
-                rng = Random(42)
-                draws = [mean(rng.choices(groups, k=len(groups))) for _ in range(2000)]
-                limits = quantiles(draws, n=1000, method="inclusive")
-                low, high = limits[24], limits[974]
-            yield {"workflow": mode, "reference": reference, "metric": metric,
-                   "prompts": len(groups), "pairs": sum(map(len, clusters.values())),
-                   "mean_delta": mean(groups), "lower_95": low, "upper_95": high}
+            yield {"workflow": mode, "reference": reference, "metric": metric, **clustered_deltas(clusters)}
 
 
 def main(root):

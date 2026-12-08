@@ -1,12 +1,13 @@
 """Verify the paired case outputs and summarize the extended TCP trials."""
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
+import filecmp
 from pathlib import Path
-from statistics import mean, median, quantiles
+from statistics import median, quantiles
 
 from .followup import jobs, read
-from .report_evaluation import QUALITY
+from .report_evaluation import QUALITY, clustered_deltas
 from .score_quality import publish
 from .verify_bigsmall import verify_case
 from .verify_duet import read_log
@@ -38,12 +39,44 @@ def route_budget(rows, profile, switch):
         budget = {"accept": 1, "refine": 1 if steps == 1 else 1 + steps, "reject": 5, "target-only": 4}[route]
         if row["large_steps"] != budget or (route == "refine" and row.get("refine_steps", steps) != steps):
             raise ValueError(f"Incorrect {profile} target budget at chunk {index}")
-    return {"routes": Counter(row["route"] for row in rows), "large_steps": sum(row["large_steps"] for row in rows)}
+    return {"routes": Counter(row["route"] for row in rows),
+            "refine_steps": Counter(row.get("refine_steps", 1) for row in rows if row["route"] == "refine"),
+            "large_steps": sum(row["large_steps"] for row in rows)}
 
 
 def quality_deltas(current, reference):
     return {field: current[field] - reference[field] if current[field] is not None and reference[field] is not None else None
             for field in QUALITY}
+
+
+def summarize_specwm(cases):
+    quality = {}
+    for metric in QUALITY:
+        prompts = defaultdict(list)
+        for case in cases:
+            value = case["quality_delta"][metric]
+            if value is not None:
+                prompts[case["case"].rsplit("-seed-", 1)[0]].append(value)
+        if prompts:
+            quality[metric] = clustered_deltas(prompts)
+
+    budgets = {}
+    for policy in ("fixed", "transition"):
+        routes = Counter()
+        refinement = Counter()
+        steps = 0
+        for case in cases:
+            result = case[policy]
+            routes.update(result["routes"])
+            refinement.update(result["refine_steps"])
+            steps += result["large_steps"]
+        budgets[policy] = {"routes": routes, "refine_steps": refinement, "large_steps": steps}
+
+    warm = [case["warm_timing"] for case in cases if "warm_timing" in case]
+    return {"cases": cases, "quality_summary": quality, "budgets": budgets,
+            "video_matches_fixed": sum(case["video_matches_fixed"] for case in cases),
+            "warm_timing_summary": {"pairs": len(warm),
+                                    "median_delta_seconds": median(row["transition_seconds"] - row["fixed_seconds"] for row in warm)}}
 
 
 def verify_stream(run, scenario, config):
@@ -103,7 +136,10 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     args = parser.parse_args()
     plan = read(args.plan)
-    threshold = read(args.run / "thresholds.json")["bigsmall_threshold"]
+    thresholds = read(args.run / "thresholds.json")
+    if thresholds != read(args.baseline / "thresholds.json"):
+        raise ValueError("Follow-up thresholds differ from the original calibration")
+    threshold = thresholds["bigsmall_threshold"]
     spec = []
     long = []
     for key, identifier, reference, modes in jobs(args.baseline, plan):
@@ -119,11 +155,14 @@ def main():
             switch = reference.get("prompt_switch")
             item = {"case": identifier, "fixed": route_budget(fixed_rows, "fixed", switch),
                     "transition": route_budget(rows, "transition", switch),
+                    "video_matches_fixed": filecmp.cmp(existing / "sample.mp4", path / "specwm-transition/sample.mp4", shallow=False),
                     "quality_delta": quality_deltas(quality["specwm-transition"], quality["specwm-fixed"])}
             if identifier in plan["specwm_timing_cases"]:
                 fixed, _ = case_rows(path / "specwm-fixed", reference)
                 item["warm_timing"] = {"fixed_seconds": fixed["generation_seconds"],
-                                       "transition_seconds": adaptive["generation_seconds"], "worker": status["worker"]}
+                                       "transition_seconds": adaptive["generation_seconds"], "worker": status["worker"],
+                                       "fixed_matches_archived": filecmp.cmp(existing / "sample.mp4",
+                                                                             path / "specwm-fixed/sample.mp4", shallow=False)}
             spec.append(item)
         else:
             case = {"case": identifier, "workflows": {}}
@@ -135,12 +174,7 @@ def main():
                     result["step_budgets"] = verify_case(path / label, mode, threshold)
                 case["workflows"][label] = result
             long.append(case)
-    quality_summary = {}
-    for metric in QUALITY:
-        values = [case["quality_delta"][metric] for case in spec if case["quality_delta"][metric] is not None]
-        if values:
-            quality_summary[metric] = {"paired_cases": len(values), "mean_delta": mean(values)}
-    result = {"specwm": {"cases": spec, "quality_summary": quality_summary}, "bigsmall": long,
+    result = {"specwm": summarize_specwm(spec), "bigsmall": long,
               "latentduet": {scenario: verify_stream(args.run, scenario, plan["latentduet"]) for scenario in ("clean", "faults")}}
     publish(args.run / "followup-results.json", result)
     print(f"Verified {len(spec)} SpecWM pairs, {len(long)} BigSmall pairs, and two LatentDuet physical-host trials.")
