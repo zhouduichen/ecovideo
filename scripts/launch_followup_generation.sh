@@ -12,6 +12,14 @@ exec 9>"$run/workers/.generation-$host_type.lock"
 flock -n 9
 
 if [ "$host_type" = cloud ]; then
+    # A cold cloud job may have opened its log before loading the second GPU.
+    while [ -s "$run/workers/duet-cloud.pid" ]; do
+        duet_pid=$(cat "$run/workers/duet-cloud.pid")
+        state=$(ps -p "$duet_pid" -o stat= || true)
+        case "$state" in ""|Z*) break ;; esac
+        if grep -q '"event": "listening"' "$run/stream/faults/duet-cloud/stream.jsonl" 2>/dev/null; then break; fi
+        sleep 15
+    done
     until gpus=$(pair) && [ -n "$gpus" ]; do sleep 15; done
     deps=$(cat /data/ecovideo/logs/local-deps.path)
     gpu_args=(--gpus "\"device=$gpus\"")
