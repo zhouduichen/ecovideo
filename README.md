@@ -77,3 +77,20 @@ late-discard and dropped-packet cases, and reads the 45-frame output video.
 
 The common profile exercises the three inference workflows. Original-paper
 measurements require their corresponding model, cache, and deployment settings.
+
+## Paired follow-up
+
+`benchmarks/followup.json` defines the previous SpecWM cases used for warm
+timing, the two 12-chunk BigSmall cases, and the clean and faulted TCP trials.
+Use the original paired run as `--baseline` and copy its `thresholds.json`
+into the new run. `ecovideo.followup` claims a case once across workers and
+keeps the fixed and transition-aware timing runs on the same device pair.
+`ecovideo.score_followup` reads the new videos and the previous fixed-policy
+scores. `ecovideo.report_followup` verifies the budgets, paired settings and
+both TCP histories before publishing `followup-results.json`.
+
+The lab launchers expect the run under `/data/ecovideo/runs`. Use
+`scripts/launch_followup_generation.sh` on a host with a free GPU pair and
+`scripts/launch_duet_followup.sh` on each host with the role and cloud address.
+Both use the checkpoints from the original paired experiment. The stream
+report counts correction payload bytes separately from accepted payload bytes.
