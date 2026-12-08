@@ -10,8 +10,6 @@ from unittest.mock import patch
 
 
 WORKFLOWS = ("small-only", "large-only", "bigsmall-fast", "bigsmall", "specwm", "latentduet")
-CENTERS = (4, 14, 26, 38, 50, 62, 74)
-BOUNDARIES = (9, 21, 33, 45, 57, 69)
 
 
 def publish(path, data):
@@ -100,17 +98,17 @@ class Scorer:
             switch_margin = finite_values(cosine[start:, 1] - cosine[start:, 0])
         return clip_scores, switch_margin
 
-    def seam_scores(self, get_frames, switch):
+    def seam_scores(self, get_frames, switch, boundaries):
         import torch
 
         def make_input(indices):
             return torch.as_tensor(get_frames(indices), device=self.device).permute(0, 3, 1, 2).float() / 127.5 - 1.0
 
-        left = [index for b in BOUNDARIES for index in (b - 1, b - 2, b)]
-        right = [index for b in BOUNDARIES for index in (b, b - 1, b + 1)]
+        left = [index for b in boundaries for index in (b - 1, b - 2, b)]
+        right = [index for b in boundaries for index in (b, b - 1, b + 1)]
         distances = finite_values(self.lpips(make_input(left), make_input(right)))
         records = []
-        for index, boundary in enumerate(BOUNDARIES, 1):
+        for index, boundary in enumerate(boundaries, 1):
             seam, before, after = distances[(index - 1) * 3:index * 3]
             adjacent = (before + after) / 2
             records.append({
@@ -126,6 +124,7 @@ class Scorer:
     def score(self, path, summary):
         import numpy as np
         import torch
+        from .prepare_quality import frame_plan
 
         with np.load(path, allow_pickle=False) as bundle:
             frames = bundle["frames"]
@@ -135,7 +134,8 @@ class Scorer:
         def take(indices):
             return frames[[positions[index] for index in indices]]
 
-        centers = take(CENTERS)
+        center_indices, boundaries, _ = frame_plan(summary["chunks"])
+        centers = take(center_indices)
         unavailable = dict(self.unavailable)
         musiq = seams = None
         with torch.inference_mode():
@@ -146,9 +146,9 @@ class Scorer:
                     musiq = [score for batch in pixels.split(2) for score in finite_values(self.musiq(batch))]
                 except Exception as exc:
                     unavailable["musiq"] = f"{type(exc).__name__}: {exc}"
-            if self.lpips is not None:
+            if self.lpips is not None and boundaries:
                 try:
-                    seams = self.seam_scores(take, summary.get("prompt_switch"))
+                    seams = self.seam_scores(take, summary.get("prompt_switch"), boundaries)
                 except Exception as exc:
                     unavailable["lpips"] = f"{type(exc).__name__}: {exc}"
         if self.require_optional and unavailable:
