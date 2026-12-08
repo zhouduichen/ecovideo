@@ -27,6 +27,8 @@ def _unpack(payload, shape, dtype):
 
 def encode_residual(residual, quantization):
     if quantization == 0:
+        if not torch.isfinite(residual).all():
+            raise ValueError("Cannot encode a non-finite correction residual")
         return _pack(residual.to(device="cpu", dtype=torch.float64))
 
     residual = residual.to(device="cpu", dtype=torch.float32)
@@ -35,8 +37,8 @@ def encode_residual(residual, quantization):
     blocks = padded.unfold(-2, 4, 4).unfold(-2, 4, 4)
     dct = _dct_matrix(residual.dtype)
     coefficients = ((dct @ blocks @ dct.T) / quantization).round()
-    if coefficients.abs().max() >= 2**31:
-        raise ValueError("quantization step is too small for 32-bit coefficients")
+    if not torch.isfinite(coefficients).all() or coefficients.abs().max() >= 2**31:
+        raise ValueError("Correction residual exceeds the range of finite 32-bit coefficients")
     return _pack(coefficients.to(torch.int32))
 
 

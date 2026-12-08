@@ -1,6 +1,7 @@
 """Measure six workflows under the same warmed, paired GPU settings."""
 
 import argparse
+from contextlib import closing, nullcontext
 from copy import copy
 import json
 import os
@@ -10,7 +11,7 @@ from time import perf_counter
 import traceback
 
 from .batch import publish
-from .run import WORKFLOWS, make_workflow, parse_args
+from .run import WORKFLOWS, generate_chunk, make_workflow, parse_args
 from .sampling import generate
 
 
@@ -75,24 +76,17 @@ def run_timing(settings, mode, backend, devices, torch):
         torch.cuda.reset_peak_memory_stats(device)
     resident = {device: torch.cuda.memory_allocated(device) for device in devices}
     started = perf_counter()
-    for index in range(settings.chunks):
-        started_chunk = perf_counter()
-        prompt = settings.prompt
-        if settings.prompt_switch is not None and index >= settings.prompt_switch["chunk"]:
-            prompt = settings.prompt_switch["prompt"]
-        if workflow is None:
-            role = mode.split("-", 1)[0]
-            latent, _ = generate(backend.open(role, index, history, prompt))
-            metrics = {"route": role, "large_steps": 4 * (role == "large"),
-                       "small_steps": 4 * (role == "small")}
-        else:
-            latent, metrics = workflow.generate_chunk(backend, index, history, prompt)
-        committed = latent.detach().cpu()
-        if not torch.isfinite(committed).all():
-            raise RuntimeError(f"Non-finite latent for {mode} chunk {index}")
-        history.append(committed)
-        synchronize(torch, devices)
-        chunk_timings.append({"chunk": index, "seconds": perf_counter() - started_chunk, **metrics})
+    lifecycle = closing(workflow) if mode == "specwm" else nullcontext()
+    with lifecycle:
+        for index in range(settings.chunks):
+            started_chunk = perf_counter()
+            latent, metrics = generate_chunk(settings, mode, workflow, backend, index, history)
+            committed = latent.detach().cpu()
+            if not torch.isfinite(committed).all():
+                raise RuntimeError(f"Non-finite latent for {mode} chunk {index}")
+            history.append(committed)
+            synchronize(torch, devices)
+            chunk_timings.append({"chunk": index, "seconds": perf_counter() - started_chunk, **metrics})
     generated = perf_counter()
     pixels = backend.decode(history)
     synchronize(torch, devices)
@@ -177,9 +171,9 @@ def main():
                     synchronize(torch, devices)
                 backend.seed = settings.seed
                 started = perf_counter()
-                backend._encode(settings.prompt)
+                backend.encode_prompt(settings.prompt)
                 if settings.prompt_switch is not None:
-                    backend._encode(settings.prompt_switch["prompt"])
+                    backend.encode_prompt(settings.prompt_switch["prompt"])
                 synchronize(torch, devices)
                 prepare_seconds = perf_counter() - started
                 for ordinal, mode in enumerate(order, start=1):

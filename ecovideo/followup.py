@@ -22,8 +22,14 @@ def jobs(baseline, plan):
     long = plan["bigsmall_long"]
     if len(originals) != 24 or not set(timed + long["cases"]) <= set(originals):
         raise ValueError("The follow-up requires all 24 original comparison cases")
+    if not timed or len(set(timed)) != len(timed) or len(set(long["cases"])) != len(long["cases"]):
+        raise ValueError("Follow-up case lists must be unique and include warm timing cases")
+    if not 0 < long["switch_chunk"] < long["chunks"]:
+        raise ValueError("The long comparison requires an in-range prompt switch")
     for index, identifier in enumerate(long["cases"]):
         summary = read(paired / identifier / "large-only" / "summary.json")
+        if not summary.get("prompt_switch"):
+            raise ValueError(f"The long comparison requires a switch prompt for {identifier}")
         summary["chunks"] = long["chunks"]
         summary["prompt_switch"]["chunk"] = long["switch_chunk"]
         modes = ("small-only", "bigsmall", "bigsmall-fast", "large-only")
@@ -48,6 +54,8 @@ def main():
     options, remaining = parser.parse_known_args()
     args = parse_args(remaining, require_workflow=False)
     thresholds = read(args.output / "thresholds.json")
+    for directory in ("claims", "case-status", "evaluation"):
+        (args.output / directory).mkdir(parents=True, exist_ok=True)
 
     import torch
     from .backend import Backend
@@ -84,9 +92,9 @@ def main():
                 if settings.chunks not in warmed_lengths:
                     warm_backend(backend, settings)
                     warmed_lengths.add(settings.chunks)
-                backend._encode(settings.prompt)
+                backend.encode_prompt(settings.prompt)
                 if settings.prompt_switch is not None:
-                    backend._encode(settings.prompt_switch["prompt"])
+                    backend.encode_prompt(settings.prompt_switch["prompt"])
                 for device in set(devices.values()):
                     torch.cuda.synchronize(device)
                 for label, mode, transition in modes:

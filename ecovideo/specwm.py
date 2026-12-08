@@ -160,6 +160,7 @@ class SpecWM:
             self._fallback_remaining = 4
             self._reject_streak = 0
         disposition = None
+        small_steps = _STEP_COUNT
         if lookahead is not None:
             if route == "accept":
                 self._pending = lookahead
@@ -168,13 +169,14 @@ class SpecWM:
                 # The next call rebuilds KV from the actual committed prefix.
                 if not lookahead.cancel():
                     lookahead.result()
+                    small_steps += _STEP_COUNT
                 disposition = "discarded"
         return latent, {
             "route": route,
             "score": score,
             "refine_steps": refinement,
             "large_steps": large_steps,
-            "small_steps": _STEP_COUNT,
+            "small_steps": small_steps,
             "draft_reused": reused,
             "lookahead": disposition,
         }

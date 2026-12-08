@@ -2,3 +2,7 @@ __pycache__/
 .venv/
 .pytest_cache/
 runs/
+*.pt
+*.pth
+*.safetensors
+*.mp4

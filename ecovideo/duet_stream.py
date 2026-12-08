@@ -12,7 +12,7 @@ from threading import Lock, Thread, Timer
 from time import monotonic, sleep
 
 from .latentduet import decode_residual, encode_residual
-from .run import parse_args, write_video
+from .run import parse_args, prompt_for_chunk, write_video
 from .sampling import generate
 
 
@@ -51,6 +51,8 @@ class Channel:
 def extend_history(prefix, chunk):
     import torch
 
+    if not torch.isfinite(chunk).all():
+        raise ValueError("Cannot commit a non-finite latent")
     return hashlib.sha256(bytes.fromhex(prefix) + chunk.contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
@@ -94,7 +96,7 @@ def serve_stream(channel, backend, config, log, *, delays, drops):
             request = expect(channel, "request", index)
             if request["prefix"] != prefix:
                 raise RuntimeError(f"Committed histories diverge before chunk {index}")
-            prompt = config["prompt"]
+            prompt = prompt_for_chunk(config["prompt"], config.get("prompt_switch"), index)
             replica = generate_role(backend, "small", index, history, prompt)
             correction = None
             payload = b""
@@ -186,7 +188,8 @@ def play_stream(channel, backend, config, deadline_seconds, log):
                 channel.send({"kind": "request", "chunk": index, "prefix": prefix})
             except OSError:
                 disconnect(index)
-        prediction = generate_role(backend, "small", index, history, config["prompt"])
+        prompt = prompt_for_chunk(config["prompt"], config.get("prompt_switch"), index)
+        prediction = generate_role(backend, "small", index, history, prompt)
         edge_ready = monotonic()
         selected, route = prediction, "fallback"
         received = 0
@@ -281,6 +284,8 @@ def main():
 
     config = {"chunks": args.chunks, "prompt": args.prompt, "seed": args.seed,
               "context_frames": args.context_frames, "quantization": args.duet_quantization}
+    if args.prompt_switch is not None:
+        config["prompt_switch"] = args.prompt_switch
     paths = {"large": args.large, "small": args.small, "wan": args.wan}
     devices = {"large": args.large_device, "small": args.small_device, "aux": args.aux_device}
     backend = Backend(args.upstream, paths, devices, args.seed, context_frames=args.context_frames)
@@ -294,6 +299,8 @@ def main():
         roles = ("small", "large") if options.role == "cloud" else ("small",)
         for role in roles:
             generate_role(backend, role, 0, (), args.prompt)
+        if args.prompt_switch is not None:
+            backend.encode_prompt(args.prompt_switch["prompt"])
         if options.role == "cloud":
             with socket.create_server((options.address, options.port)) as listener:
                 listener.settimeout(options.socket_timeout)

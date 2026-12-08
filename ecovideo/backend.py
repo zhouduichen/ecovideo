@@ -232,7 +232,8 @@ class Backend:
         self.models[role] = _Model(model, device, self.context_frames)
         return self.models[role]
 
-    def _encode(self, prompt: str) -> torch.Tensor:
+    @torch.inference_mode()
+    def encode_prompt(self, prompt: str) -> torch.Tensor:
         if prompt in self.embeddings:
             return self.embeddings[prompt]
 
@@ -272,7 +273,7 @@ class Backend:
         self, role: str, index: int, history: Sequence[torch.Tensor], prompt: str
     ) -> _Session:
         model = self._model(role)
-        embedding = self._encode(prompt)
+        embedding = self.encode_prompt(prompt)
         model.reset()
         session = _Session(model, index, self.seed, embedding)
         if not history or not self.context_frames:

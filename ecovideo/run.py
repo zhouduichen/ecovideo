@@ -83,6 +83,25 @@ def make_workflow(args, mode):
     return None
 
 
+def prompt_for_chunk(prompt, switch, index):
+    if switch is not None and index >= switch["chunk"]:
+        return switch["prompt"]
+    return prompt
+
+
+def generate_chunk(args, mode, workflow, backend, index, history):
+    switch = getattr(args, "prompt_switch", None)
+    prompt = prompt_for_chunk(args.prompt, switch, index)
+    if workflow is None:
+        role = mode.split("-", 1)[0]
+        latent, _ = generate(backend.open(role, index, history, prompt))
+        return latent, {"route": role, "large_steps": 4 * (role == "large"), "small_steps": 4 * (role == "small")}
+    if mode == "specwm" and args.spec_overlap and index + 1 < args.chunks:
+        next_prompt = prompt_for_chunk(args.prompt, switch, index + 1)
+        return workflow.generate_chunk(backend, index, history, prompt, next_prompt=next_prompt)
+    return workflow.generate_chunk(backend, index, history, prompt)
+
+
 def write_video(path, pixels):
     import imageio_ffmpeg
     import torch
@@ -116,26 +135,11 @@ def run_workflow(args, mode, backend, devices, outputs):
     if collect_changes:
         from .bigsmall import change_score
 
-    def prompt_for(index):
-        if prompt_switch is not None and index >= prompt_switch["chunk"]:
-            return prompt_switch["prompt"]
-        return args.prompt
-
     lifecycle = closing(workflow) if mode == "specwm" else nullcontext()
     with lifecycle, (outputs / "chunks.jsonl").open("w", encoding="utf-8") as chunk_log:
         for index in range(args.chunks):
             chunk_started = perf_counter()
-            prompt = prompt_for(index)
-            if workflow is None:
-                role = mode.split("-", 1)[0]
-                latent, _ = generate(backend.open(role, index, history, prompt))
-                metrics = {"route": role, "large_steps": 4 if role == "large" else 0,
-                           "small_steps": 4 if role == "small" else 0}
-            elif mode == "specwm" and args.spec_overlap:
-                next_prompt = prompt_for(index + 1) if index + 1 < args.chunks else None
-                latent, metrics = workflow.generate_chunk(backend, index, history, prompt, next_prompt=next_prompt)
-            else:
-                latent, metrics = workflow.generate_chunk(backend, index, history, prompt)
+            latent, metrics = generate_chunk(args, mode, workflow, backend, index, history)
             if collect_changes and index >= 2:
                 metrics["calibration_change_score"] = change_score(history[-2], history[-1])
             committed = latent.detach().cpu()

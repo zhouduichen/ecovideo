@@ -9,6 +9,8 @@ The runner expects the Krea source at commit
 Wan2.1-T2V-1.3B directory containing UMT5, its tokenizer and the VAE. Install
 `requirements.txt` in a CUDA-enabled PyTorch environment. The single-node L40
 smoke used `pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel` with native SDPA.
+For frame preparation and quality scoring, install the `torchvision` build
+that matches your PyTorch installation, then install `requirements-quality.txt`.
 
 ```bash
 python -m ecovideo.run \
@@ -29,6 +31,8 @@ python -m ecovideo.run \
   specific route, and `--spec-accept` and `--spec-reject` set calibrated thresholds.
   `--spec-overlap` enables one-chunk lookahead. Accept retains the next draft.
   Refine and Reject discard it and rebuild KV from the committed history.
+  `small_steps` includes discarded drafts that actually ran. A retained draft
+  is counted with the chunk that uses it.
   `--spec-transition-refinement` schedules 3, 2, then 1 denoising steps for chunks
   routed to refinement, starting at the first chunk and at each prompt change.
   Use `--prompt-switch CHUNK PROMPT` to introduce a change during a standalone
@@ -44,7 +48,8 @@ it checks automatic routing and an all-refine run to verify the step schedule.
 `python -m ecovideo.duet_stream` uses the same model arguments and adds `--role
 cloud` or `--role edge`, `--address`, and `--port`. Run the cloud first, then
 start the edge with the same seed, prompt, chunk count, context, and
-quantization. `--deadline` sets the edge's correction window in seconds.
+quantization. To use `--prompt-switch`, pass the same chunk and prompt to both
+roles. `--deadline` sets the edge's correction window in seconds.
 With shared storage, start both roles together using `--port 0` on the cloud
 and `--wait-for-cloud` with the new cloud `stream.jsonl` path on the edge.
 The edge loads its model while the cloud prepares its listening endpoint.
@@ -69,6 +74,7 @@ python -m ecovideo.verify_duet /path/to/stream-run
 python -m unittest discover -s tests -v
 ```
 
+GitHub Actions runs the same regression tests on CPU using test models.
 The BigSmall check reads the frozen calibration threshold and verifies each
 logged planner allocation, including prompt changes and the skip cap. The
 LatentDuet check compares every commitment at both endpoints, confirms the
@@ -77,6 +83,9 @@ late-discard and dropped-packet cases, and reads the 45-frame output video.
 
 The common profile exercises the three inference workflows. Original-paper
 measurements require their corresponding model, cache, and deployment settings.
+Archived runs preserve the original deterministic noise schedule. Nearby seed
+values can reuse draws at shifted chunk or denoising positions. The paired
+quality intervals therefore resample prompts with their seed pairs.
 
 ## Paired follow-up
 
@@ -89,8 +98,26 @@ keeps the fixed and transition-aware timing runs on the same device pair.
 scores. `ecovideo.report_followup` verifies the budgets, paired settings and
 both TCP histories before publishing `followup-results.json`.
 
-The lab launchers expect the run under `/data/ecovideo/runs`. Use
-`scripts/launch_followup_generation.sh` on a host with a free GPU pair and
-`scripts/launch_duet_followup.sh` on each host with the role and cloud address.
-Both use the checkpoints from the original paired experiment. The stream
-report counts correction payload bytes separately from accepted payload bytes.
+The lab launchers use the checkpoints from the original paired experiment and
+expect a run under `/data/ecovideo/runs`. Set `RUN` to a fresh run directory and
+`BASELINE` to the original paired run. From the repository root, stage the code
+and calibration once on shared storage:
+
+```bash
+mkdir -p "$RUN"/{workers,source,generation-source,stream/clean,stream/faults}
+git archive HEAD | tar -xf - -C "$RUN/source"
+git archive HEAD | tar -xf - -C "$RUN/generation-source"
+cp "$BASELINE/thresholds.json" "$RUN/thresholds.json"
+```
+
+The role accounts need write access to the shared run directories. Launch
+`bash "$RUN/generation-source/scripts/launch_followup_generation.sh" "$RUN" "$BASELINE" cloud`
+on the host with working NVIDIA management tools, or pass `edge` for the CUDA
+driver probe path. Launch
+`bash "$RUN/source/scripts/launch_duet_followup.sh" "$RUN" "$BASELINE" ROLE "$CLOUD_ADDRESS"`
+on the two hosts with `ROLE` set to `cloud` or `edge`. The stream report counts
+correction payload bytes separately from accepted payload bytes.
+
+Case claims persist across worker launches. To retry a failed case, confirm
+its owner has exited, move its partial output and status to a backup outside
+the run's evaluation directories, then clear its claim before restarting a worker.

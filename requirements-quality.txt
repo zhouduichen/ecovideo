@@ -1,0 +1,5 @@
+-r requirements.txt
+Pillow==11.3.0
+lpips==0.1.4
+pyiqa==0.1.15
+torchvision

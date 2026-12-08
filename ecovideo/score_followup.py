@@ -33,6 +33,7 @@ def main():
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
     args.require_optional = True
+    (args.output / "quality").mkdir(parents=True, exist_ok=True)
 
     scorer = None
     pending = list(jobs(args.baseline, read(args.plan)))

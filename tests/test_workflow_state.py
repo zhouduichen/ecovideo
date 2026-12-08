@@ -1,12 +1,16 @@
 import socket
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from ecovideo.benchmark_timing import run_timing
 from ecovideo.duet_stream import Channel, play_stream, serve_stream, wait_for_cloud
+from ecovideo.latentduet import encode_residual
 from ecovideo.specwm import SpecWM
 
 
@@ -34,6 +38,44 @@ class Backend:
 
 
 class WorkflowStateTest(unittest.TestCase):
+    def test_timing_runs_lookahead_through_a_prompt_switch(self):
+        settings = SimpleNamespace(
+            chunks=7, seed=42, context_frames=3, prompt="first",
+            prompt_switch={"chunk": 1, "prompt": "different"}, spec_overlap=True,
+            spec_refine_steps=1, spec_force="accept", spec_transition_refinement=False,
+            spec_accept=None, spec_reject=None,
+        )
+
+        class TimingBackend(Backend):
+            def decode(self, history):
+                self.switched_value = history[1].flatten()[0].item()
+                return torch.zeros(1, 81)
+
+        backend = TimingBackend()
+        result = run_timing(settings, "specwm", backend, [], torch)
+        self.assertEqual(backend.switched_value, 21)
+        self.assertEqual([row["draft_reused"] for row in result["chunk_timings"]], [False] + [True] * 6)
+
+    def test_counts_completed_discarded_lookahead(self):
+        class CompletedExecutor:
+            def submit(self, function, *args):
+                future = Future()
+                future.set_result(function(*args))
+                return future
+
+            def shutdown(self, **kwargs):
+                pass
+
+        with patch("ecovideo.specwm.ThreadPoolExecutor", return_value=CompletedExecutor()):
+            workflow = SpecWM(forced="refine", overlap=True)
+        try:
+            latent, first = workflow.generate_chunk(Backend(), 0, [], "first", next_prompt="second")
+            _, second = workflow.generate_chunk(Backend(), 1, [latent], "second")
+        finally:
+            workflow.close()
+        self.assertEqual(first["lookahead"], "discarded")
+        self.assertEqual((first["small_steps"], second["small_steps"]), (8, 4))
+
     def test_lookahead_preserves_only_the_accepted_history(self):
         prompts = ("first", "different", "different")
         for route in ("accept", "refine", "reject"):
@@ -140,6 +182,47 @@ class WorkflowStateTest(unittest.TestCase):
         self.assertEqual(len(history), 3)
         self.assertEqual([row["route"] for row in trace if "route" in row], ["fallback"] * 3)
         self.assertEqual(trace[-1]["event"], "local_history_complete")
+
+    def test_tcp_prompt_switch_is_applied_to_both_models(self):
+        config = {"prompt": "first", "prompt_switch": {"chunk": 1, "prompt": "second"},
+                  "chunks": 3, "seed": 42, "context_frames": 3, "quantization": 0.1}
+
+        class RecordingBackend(Backend):
+            def __init__(self):
+                self.prompts = []
+
+            def open(self, role, index, history, prompt):
+                self.prompts.append((role, index, prompt))
+                return super().open(role, index, history, prompt)
+
+        edge_backend, cloud_backend = RecordingBackend(), RecordingBackend()
+        edge_log = []
+        edge, cloud = socket.socketpair()
+        with edge, cloud, ThreadPoolExecutor(max_workers=1) as pool:
+            edge.settimeout(5)
+            cloud.settimeout(5)
+            server = pool.submit(serve_stream, Channel(cloud), cloud_backend, config,
+                                 lambda row: None, delays={}, drops=set())
+            play_stream(Channel(edge), edge_backend, config, 2, edge_log.append)
+            server.result(timeout=5)
+        expected = list(enumerate(("first", "second", "second")))
+        self.assertEqual([(index, prompt) for _, index, prompt in edge_backend.prompts], expected)
+        for role in ("small", "large"):
+            self.assertEqual([(index, prompt) for name, index, prompt in cloud_backend.prompts if name == role], expected)
+        self.assertEqual(edge_log[-1]["event"], "shared_history_verified")
+
+    def test_rejects_nonfinite_commits_and_quantizer_overflow(self):
+        class NonfiniteBackend:
+            def open(self, role, index, history, prompt):
+                return Session(float("nan"))
+
+        config = {"prompt": "first", "chunks": 1, "quantization": 0.0}
+        with self.assertRaisesRegex(ValueError, "non-finite latent"):
+            play_stream(None, NonfiniteBackend(), config, 1, lambda row: None)
+        residual = torch.zeros(1, 1, 1, 4, 8)
+        residual[..., 4:] = 1
+        with self.assertRaisesRegex(ValueError, "finite 32-bit"):
+            encode_residual(residual, 1e-60)
 
     def test_unreachable_cloud_uses_local_generation_from_first_chunk(self):
         config = {"prompt": "scene", "chunks": 3, "seed": 42, "context_frames": 3, "quantization": 0.1}
