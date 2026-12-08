@@ -3,6 +3,7 @@ set -eu
 
 r=$1
 role=$2
+transition_source=${3:-}
 image=pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
 relative=${r#/data/ecovideo/}
 upstream=/project/upstream
@@ -35,6 +36,36 @@ pair() {
     done
 }
 
+verify_transition() {
+    local gpus=$1 status=0 paired=/data/ecovideo/runs/paired-20261207.1L7QVK
+    local values
+    values=$(python3 - "$paired" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+case = json.loads((root / "evaluation/prompt-10-seed-42/specwm/summary.json").read_text())
+thresholds = json.loads((root / "thresholds.json").read_text())
+switch = case["prompt_switch"]
+print(case["seed"], case["chunks"], case["context_frames"], thresholds["spec_accept"],
+      thresholds["spec_reject"], case["prompt"], switch["chunk"], switch["prompt"], sep="\n")
+PY
+    ) || { printf '%s\n' "$?" >"$r/specwm-transition-exit"; return; }
+    local config
+    mapfile -t config <<<"$values"
+    local project_source="/project/${transition_source#/data/ecovideo/}"
+    printf '%s verifying SpecWM prompt switches on %s\n' "$(date -Is)" "$gpus"
+    run_container --gpus "\"device=$gpus\"" --network none \
+        -e "PYTHONPATH=$project_source:/deps" -w "$project_source" "$image" \
+        python -u -m ecovideo.verify_specwm --upstream "$upstream" --large "$large" --small "$small" --wan "$wan" \
+        --large-device cuda:0 --small-device cuda:1 --aux-device cuda:1 \
+        --spec-transition-refinement --seed "${config[0]}" --chunks "${config[1]}" --context-frames "${config[2]}" \
+        --spec-accept "${config[3]}" --spec-reject "${config[4]}" --prompt "${config[5]}" \
+        --prompt-switch "${config[6]}" "${config[7]}" --output "/project/$relative/specwm-transition" || status=$?
+    printf '%s\n' "$status" >"$r/specwm-transition-exit"
+}
+
 if [ "$role" = cloud ]; then
     deps=$(cat /data/ecovideo/logs/local-deps.path)
     if [ ! -s "$r/bigsmall-verification.json" ]; then
@@ -54,8 +85,13 @@ if [ "$role" = cloud ]; then
     fi
     [ "$(cat "$r/specwm-exit")" = 0 ]
     printf '%s waiting for an available edge GPU and a free cloud pair\n' "$(date -Is)"
-    until [ -n "$(find "$r/workers" -name edge-available -mmin -1 -print -quit)" ] && \
-        gpus=$(pair) && [ -n "$gpus" ]; do sleep 20; done
+    while true; do
+        if gpus=$(pair) && [ -n "$gpus" ]; then
+            if [ -n "$(find "$r/workers" -name edge-available -mmin -1 -print -quit)" ]; then break; fi
+            if [ -n "$transition_source" ] && [ ! -f "$r/specwm-transition-exit" ]; then verify_transition "$gpus"; fi
+        fi
+        sleep 20
+    done
     printf '%s starting LatentDuet cloud on %s\n' "$(date -Is)" "$gpus"
     cloud_result=0
     run_container --gpus "\"device=$gpus\"" --network host "$image" \
@@ -72,6 +108,10 @@ if [ "$role" = cloud ]; then
     done
     /data/ecovideo/venv/bin/python -m ecovideo.verify_duet "$r" >"$r/.duet-verification.json"
     mv "$r/.duet-verification.json" "$r/duet-verification.json"
+    if [ -n "$transition_source" ] && [ ! -f "$r/specwm-transition-exit" ]; then
+        until gpus=$(pair) && [ -n "$gpus" ]; do sleep 20; done
+        verify_transition "$gpus"
+    fi
 else
     deps=/data/ecovideo/docker-deps
     ready="$r/workers/edge-available"

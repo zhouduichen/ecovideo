@@ -38,7 +38,8 @@ python -m ecovideo.run \
 
 `python -m ecovideo.verify_specwm` accepts the same model arguments as `run`.
 It compares serial and overlapped committed latents for all three routes and
-records the result in `verification.json`.
+records the result in `verification.json`. With `--spec-transition-refinement`,
+it checks automatic routing and an all-refine run to verify the step schedule.
 
 `python -m ecovideo.duet_stream` uses the same model arguments and adds `--role
 cloud` or `--role edge`, `--address`, and `--port`. Run the cloud first, then
