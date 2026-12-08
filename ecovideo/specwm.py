@@ -43,6 +43,7 @@ class SpecWM:
         threshold: float = 0.2381,
         reject_threshold: float = 0.2704,
         refine_steps: int = 1,
+        adaptive_refinement: bool = False,
         forced: str | None = None,
         overlap: bool = False,
     ):
@@ -57,7 +58,10 @@ class SpecWM:
         self.threshold = threshold
         self.reject_threshold = reject_threshold
         self.refine_steps = refine_steps
+        self.adaptive_refinement = adaptive_refinement
         self.forced = forced
+        self._last_prompt = None
+        self._transition_index = 0
         self._reject_streak = 0
         self._fallback_remaining = 0
         self._executor = ThreadPoolExecutor(max_workers=1) if overlap else None
@@ -81,6 +85,9 @@ class SpecWM:
         if index == 0:
             self._reject_streak = 0
             self._fallback_remaining = 0
+        if self.adaptive_refinement and (index == 0 or prompt != self._last_prompt):
+            self._last_prompt = prompt
+            self._transition_index = index
 
         if self._fallback_remaining or self.forced == "target-only":
             target = backend.open("large", index, history, prompt)
@@ -90,6 +97,7 @@ class SpecWM:
             return latent, {
                 "route": "target-only",
                 "score": None,
+                "refine_steps": 0,
                 "large_steps": _STEP_COUNT,
                 "small_steps": 0,
             }
@@ -124,10 +132,16 @@ class SpecWM:
             else:
                 route = "reject"
 
+        refinement = 0
+        if route == "refine":
+            refinement = self.refine_steps
+            if self.adaptive_refinement:
+                refinement = max(1, 3 - (index - self._transition_index))
+
         large_steps = 1
         if route == "accept":
             latent = draft
-        elif route == "refine" and self.refine_steps == 1:
+        elif refinement == 1:
             latent = verified
         else:
             # The probe may have written temporary state into the target cache.
@@ -136,10 +150,10 @@ class SpecWM:
                 latent, _ = generate(target)
                 large_steps += _STEP_COUNT
             else:
-                entry = _STEP_COUNT - self.refine_steps
+                entry = _STEP_COUNT - refinement
                 aligned = _aligned_prediction(draft_trace, target.sigma(entry))
                 latent, _ = generate(target, start_at=entry, noisy=target.renoise(aligned, entry))
-                large_steps += self.refine_steps
+                large_steps += refinement
 
         self._reject_streak = self._reject_streak + 1 if route == "reject" else 0
         if self._reject_streak == 2 and self.forced is None:
@@ -158,6 +172,7 @@ class SpecWM:
         return latent, {
             "route": route,
             "score": score,
+            "refine_steps": refinement,
             "large_steps": large_steps,
             "small_steps": _STEP_COUNT,
             "draft_reused": reused,

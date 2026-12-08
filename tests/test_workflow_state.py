@@ -70,6 +70,38 @@ class WorkflowStateTest(unittest.TestCase):
             overlap.close()
         self.assertEqual(routes, ["reject", "reject"] + ["target-only"] * 4 + ["reject"])
 
+    def test_transition_refinement_follows_chunk_positions(self):
+        prompts = ("first",) * 3 + ("second",) * 7 + ("third",) * 3
+        offsets = (2, 0, 2, 2, 2, 2, 10, 10, 2, 2, 2, 2, 2)
+        expected = [
+            ("refine", 3, 4), ("accept", 0, 1), ("refine", 1, 1),
+            ("refine", 3, 4), ("refine", 2, 3), ("refine", 1, 1),
+            ("reject", 0, 5), ("reject", 0, 5),
+            ("target-only", 0, 4), ("target-only", 0, 4),
+            ("target-only", 0, 4), ("target-only", 0, 4), ("refine", 1, 1),
+        ]
+
+        class ControlledBackend:
+            def open(self, role, index, history, prompt):
+                return Session(7 + (offsets[index] if role == "large" else 0))
+
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                workflow = SpecWM(threshold=0.1, reject_threshold=0.4,
+                                  adaptive_refinement=True, overlap=overlap)
+                actual, history = [], []
+                try:
+                    for index, prompt in enumerate(prompts):
+                        next_prompt = prompts[index + 1] if index + 1 < len(prompts) else None
+                        latent, metrics = workflow.generate_chunk(
+                            ControlledBackend(), index, history, prompt, next_prompt=next_prompt,
+                        )
+                        history.append(latent)
+                        actual.append((metrics["route"], metrics["refine_steps"], metrics["large_steps"]))
+                finally:
+                    workflow.close()
+                self.assertEqual(actual, expected)
+
     def test_late_and_dropped_corrections_recover_the_same_history(self):
         config = {"prompt": "scene", "chunks": 4, "seed": 42, "context_frames": 3, "quantization": 0.1}
         edge_trace, cloud_trace = [], []

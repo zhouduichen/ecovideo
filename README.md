@@ -29,6 +29,10 @@ python -m ecovideo.run \
   specific route, and `--spec-accept` and `--spec-reject` set calibrated thresholds.
   `--spec-overlap` enables one-chunk lookahead. Accept retains the next draft.
   Refine and Reject discard it and rebuild KV from the committed history.
+  `--spec-transition-refinement` schedules 3, 2, then 1 denoising steps for chunks
+  routed to refinement, starting at the first chunk and at each prompt change.
+  Use `--prompt-switch CHUNK PROMPT` to introduce a change during a standalone
+  run. The paired baseline used fixed one-step refinement.
 - LatentDuet replays both predictor sessions on one host, with a selectable
   residual quantization step and simulated loss via `--duet-drop-chunk`.
 

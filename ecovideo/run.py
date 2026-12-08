@@ -27,13 +27,18 @@ def parse_args(argv=None, *, require_workflow=True):
     parser.add_argument("--aux-device", default="cuda:2")
     parser.add_argument("--context-frames", type=int, default=3)
     parser.add_argument("--prompt", default=DEFAULT_PROMPT)
+    parser.add_argument("--prompt-switch", nargs=2, metavar=("CHUNK", "PROMPT"),
+                        help="Change the prompt at this zero-based chunk index.")
     parser.add_argument("--chunks", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--bigsmall-threshold", type=float, default=0.35)
     parser.add_argument("--spec-accept", type=float)
     parser.add_argument("--spec-reject", type=float)
-    parser.add_argument("--spec-refine-steps", type=int, choices=(1, 2, 3), default=1)
+    refinement = parser.add_mutually_exclusive_group()
+    refinement.add_argument("--spec-refine-steps", type=int, choices=(1, 2, 3), default=1)
+    refinement.add_argument("--spec-transition-refinement", action="store_true",
+                            help="Schedule 3, 2, 1 refinement steps after a prompt change.")
     parser.add_argument("--spec-force", choices=("accept", "refine", "reject", "target-only"))
     parser.add_argument("--spec-overlap", action="store_true")
     parser.add_argument("--duet-quantization", type=float, default=0.0)
@@ -42,6 +47,15 @@ def parse_args(argv=None, *, require_workflow=True):
     args = parser.parse_args(argv)
     if args.chunks < 1 or args.context_frames < 0:
         parser.error("Use at least one chunk and a non-negative context length.")
+    if args.prompt_switch is not None:
+        chunk, prompt = args.prompt_switch
+        try:
+            chunk = int(chunk)
+        except ValueError:
+            parser.error("The prompt switch chunk must be an integer.")
+        if not 1 <= chunk < args.chunks:
+            parser.error("The prompt switch chunk must follow the first and precede the end.")
+        args.prompt_switch = {"chunk": chunk, "prompt": prompt}
     if len(set(args.workflow)) != len(args.workflow):
         parser.error("Each workflow can be selected only once per invocation.")
     return args
@@ -61,7 +75,7 @@ def make_workflow(args, mode):
         if args.spec_reject is not None:
             thresholds["reject_threshold"] = args.spec_reject
         return SpecWM(refine_steps=args.spec_refine_steps, forced=args.spec_force,
-                      overlap=args.spec_overlap, **thresholds)
+                      adaptive_refinement=args.spec_transition_refinement, overlap=args.spec_overlap, **thresholds)
     if mode == "latentduet":
         from .latentduet import LatentDuet
 
@@ -148,6 +162,8 @@ def run_workflow(args, mode, backend, devices, outputs):
             for name, device in devices.items()
         },
     }
+    if mode == "specwm":
+        result["spec_refinement"] = "transition" if args.spec_transition_refinement else args.spec_refine_steps
     (outputs / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False), flush=True)
 
