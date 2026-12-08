@@ -1,10 +1,12 @@
 import socket
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import torch
 
-from ecovideo.duet_stream import Channel, play_stream, serve_stream
+from ecovideo.duet_stream import Channel, play_stream, serve_stream, wait_for_cloud
 from ecovideo.specwm import SpecWM
 
 
@@ -159,6 +161,16 @@ class WorkflowStateTest(unittest.TestCase):
         self.assertEqual(len(history), 1)
         self.assertEqual(trace[0], {"event": "cloud_disconnected", "current_chunk": 0})
         self.assertEqual(trace[1]["route"], "fallback")
+
+    def test_rendezvous_reads_only_a_complete_listening_event(self):
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "stream.jsonl"
+            log.write_text('{"event":"listening", "port":42861', encoding="utf-8")
+            with self.assertRaises(TimeoutError):
+                wait_for_cloud(log, 0.02)
+            with log.open("a", encoding="utf-8") as file:
+                file.write("}\n")
+            self.assertEqual(wait_for_cloud(log, 1), 42861)
 
 
 if __name__ == "__main__":

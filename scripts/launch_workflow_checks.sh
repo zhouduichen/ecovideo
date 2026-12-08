@@ -84,10 +84,14 @@ if [ "$role" = cloud ]; then
         printf '%s\n' "$spec_result" >"$r/specwm-exit"
     fi
     [ "$(cat "$r/specwm-exit")" = 0 ]
-    printf '%s waiting for an available edge GPU and a free cloud pair\n' "$(date -Is)"
+    printf '%s waiting for the edge worker to start and a free cloud pair\n' "$(date -Is)"
     while true; do
+        if [ -s "$r/edge-exit" ]; then
+            printf 'Edge worker exited before cloud dispatch. See %s/workers/edge.log\n' "$r" >&2
+            exit 1
+        fi
         if gpus=$(pair) && [ -n "$gpus" ]; then
-            if [ -n "$(find "$r/workers" -name edge-available -mmin -1 -print -quit)" ]; then break; fi
+            if [ -f "$r/duet-edge/stream.jsonl" ]; then break; fi
             if [ -n "$transition_source" ] && [ ! -f "$r/specwm-transition-exit" ]; then verify_transition "$gpus"; fi
         fi
         sleep 20
@@ -95,7 +99,7 @@ if [ "$role" = cloud ]; then
     printf '%s starting LatentDuet cloud on %s\n' "$(date -Is)" "$gpus"
     cloud_result=0
     run_container --gpus "\"device=$gpus\"" --network host "$image" \
-        python -u -m ecovideo.duet_stream --role cloud --address 192.168.0.13 --port 0 \
+        python -u -m ecovideo.duet_stream --role cloud --address 192.168.0.13 --port 0 --socket-timeout 1800 \
         --upstream "$upstream" --large "$large" --small "$small" --wan "$wan" \
         --large-device cuda:0 --small-device cuda:1 --aux-device cuda:1 --chunks 4 \
         --duet-quantization 0.1 --duet-drop-chunk 2 --delay-chunk 1=30 --skip-video \
@@ -114,35 +118,8 @@ if [ "$role" = cloud ]; then
     fi
 else
     deps=/data/ecovideo/docker-deps
-    ready="$r/workers/edge-available"
-    trap 'rm -f "$ready"' EXIT
     printf '%s waiting for an idle edge GPU\n' "$(date -Is)"
-    while true; do
-        idle=$(python3 scripts/cuda_resources.py)
-        if [ -n "$idle" ]; then
-            touch "$ready"
-            port=$(python3 - "$r/duet-cloud/stream.jsonl" <<'PY'
-import json
-from pathlib import Path
-import sys
-path = Path(sys.argv[1])
-if path.is_file():
-    for line in path.read_text().splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if event.get('event') == 'listening':
-            print(event['port'])
-            break
-PY
-)
-            if [ -n "$port" ]; then break; fi
-        else
-            rm -f "$ready"
-        fi
-        sleep 20
-    done
+    until idle=$(python3 scripts/cuda_resources.py) && [ -n "$idle" ]; do sleep 20; done
     read -r _ minor uuid <<<"$(head -1 <<<"$idle")"
     mounts=(--device /dev/nvidiactl --device /dev/nvidia-uvm --device "/dev/nvidia$minor"
         -e LD_LIBRARY_PATH=/driver:/usr/local/cuda/lib64 -e "CUDA_VISIBLE_DEVICES=$uuid")
@@ -153,7 +130,8 @@ PY
     printf '%s starting LatentDuet edge on %s\n' "$(date -Is)" "$uuid"
     edge_result=0
     run_container "${mounts[@]}" --network host "$image" \
-        python -u -m ecovideo.duet_stream --role edge --address 192.168.0.13 --port "$port" --deadline 20 \
+        python -u -m ecovideo.duet_stream --role edge --address 192.168.0.13 --deadline 20 --socket-timeout 1800 \
+        --wait-for-cloud "/project/$relative/duet-cloud/stream.jsonl" \
         --upstream "$upstream" --large "$large" --small "$small" --wan "$wan" \
         --large-device cuda:0 --small-device cuda:0 --aux-device cuda:0 --chunks 4 \
         --duet-quantization 0.1 --output "/project/$relative/duet-edge" || edge_result=$?
