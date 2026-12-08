@@ -22,9 +22,13 @@ run_container() {
 }
 
 pair() {
-    local idle first second candidate
-    idle=$(nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader,nounits |
-        awk -F, '$2 < 512 && $3 == 0 {print $1}')
+    local active inventory idle first second candidate
+    active=$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader) || return 1
+    inventory=$(nvidia-smi --query-gpu=index,uuid,memory.used,utilization.gpu --format=csv,noheader,nounits) || return 1
+    idle=$(awk -F, -v active="${active//$'\n'/ }" '
+        BEGIN {split(active, jobs, " "); for (i in jobs) busy[jobs[i]] = 1}
+        {gsub(/[[:space:]]/, ""); if (!($2 in busy) && $3 ~ /^[0-9]+$/ && $3 < 512 && $4 == "0") print $1}
+    ' <<<"$inventory") || return 1
     for candidate in 0,1 2,3 0,2 0,3 1,2 1,3; do
         first=${candidate%,*} second=${candidate#*,}
         if grep -qx "$first" <<<"$idle" && grep -qx "$second" <<<"$idle"; then printf '%s\n' "$candidate"; return; fi
@@ -33,35 +37,50 @@ pair() {
 
 if [ "$role" = cloud ]; then
     deps=$(cat /data/ecovideo/logs/local-deps.path)
-    python3 -m ecovideo.verify_bigsmall /data/ecovideo/runs/paired-20261207.1L7QVK >"$r/bigsmall-verification.json"
-    printf '%s waiting for a free SpecWM pair\n' "$(date -Is)"
-    while [ -z "$(pair)" ]; do sleep 30; done
-    gpus=$(pair)
-    printf '%s verifying SpecWM on %s\n' "$(date -Is)" "$gpus"
-    spec_result=0
-    run_container --gpus "\"device=$gpus\"" --network none "$image" \
-        python -u -m ecovideo.verify_specwm --upstream "$upstream" --large "$large" --small "$small" --wan "$wan" \
-        --large-device cuda:0 --small-device cuda:1 --aux-device cuda:1 --chunks 3 \
-        --output "/project/$relative/specwm" || spec_result=$?
-    printf '%s\n' "$spec_result" >"$r/specwm-exit"
+    if [ ! -s "$r/bigsmall-verification.json" ]; then
+        python3 -m ecovideo.verify_bigsmall /data/ecovideo/runs/paired-20261207.1L7QVK >"$r/.bigsmall-verification.json"
+        mv "$r/.bigsmall-verification.json" "$r/bigsmall-verification.json"
+    fi
+    if [ ! -f "$r/specwm-exit" ]; then
+        printf '%s waiting for a free SpecWM pair\n' "$(date -Is)"
+        until gpus=$(pair) && [ -n "$gpus" ]; do sleep 30; done
+        printf '%s verifying SpecWM on %s\n' "$(date -Is)" "$gpus"
+        spec_result=0
+        run_container --gpus "\"device=$gpus\"" --network none "$image" \
+            python -u -m ecovideo.verify_specwm --upstream "$upstream" --large "$large" --small "$small" --wan "$wan" \
+            --large-device cuda:0 --small-device cuda:1 --aux-device cuda:1 --chunks 3 \
+            --output "/project/$relative/specwm" || spec_result=$?
+        printf '%s\n' "$spec_result" >"$r/specwm-exit"
+    fi
+    [ "$(cat "$r/specwm-exit")" = 0 ]
     printf '%s waiting for an available edge GPU and a free cloud pair\n' "$(date -Is)"
-    until [ -n "$(find "$r/workers" -name edge-available -mmin -1 -print -quit)" ] && [ -n "$(pair)" ]; do sleep 20; done
-    gpus=$(pair)
+    until [ -n "$(find "$r/workers" -name edge-available -mmin -1 -print -quit)" ] && \
+        gpus=$(pair) && [ -n "$gpus" ]; do sleep 20; done
     printf '%s starting LatentDuet cloud on %s\n' "$(date -Is)" "$gpus"
+    cloud_result=0
     run_container --gpus "\"device=$gpus\"" --network host "$image" \
         python -u -m ecovideo.duet_stream --role cloud --address 192.168.0.13 --port 0 \
         --upstream "$upstream" --large "$large" --small "$small" --wan "$wan" \
         --large-device cuda:0 --small-device cuda:1 --aux-device cuda:1 --chunks 4 \
         --duet-quantization 0.1 --duet-drop-chunk 2 --delay-chunk 1=30 --skip-video \
-        --output "/project/$relative/duet-cloud"
-    printf '%s\n' 0 >"$r/cloud-exit"
+        --output "/project/$relative/duet-cloud" || cloud_result=$?
+    printf '%s\n' "$cloud_result" >"$r/cloud-exit"
+    [ "$cloud_result" = 0 ]
+    for ((attempt = 0; attempt < 12; attempt++)); do
+        if [ -s "$r/edge-exit" ]; then break; fi
+        sleep 10
+    done
+    /data/ecovideo/venv/bin/python -m ecovideo.verify_duet "$r" >"$r/.duet-verification.json"
+    mv "$r/.duet-verification.json" "$r/duet-verification.json"
 else
     deps=/data/ecovideo/docker-deps
+    ready="$r/workers/edge-available"
+    trap 'rm -f "$ready"' EXIT
     printf '%s waiting for an idle edge GPU\n' "$(date -Is)"
     while true; do
         idle=$(python3 scripts/cuda_resources.py)
         if [ -n "$idle" ]; then
-            touch "$r/workers/edge-available"
+            touch "$ready"
             port=$(python3 - "$r/duet-cloud/stream.jsonl" <<'PY'
 import json
 from pathlib import Path
@@ -79,6 +98,8 @@ if path.is_file():
 PY
 )
             if [ -n "$port" ]; then break; fi
+        else
+            rm -f "$ready"
         fi
         sleep 20
     done
@@ -90,12 +111,14 @@ PY
         if [ -n "$path" ]; then mounts+=(-v "$(readlink -f "$path"):/driver/$library:ro"); fi
     done
     printf '%s starting LatentDuet edge on %s\n' "$(date -Is)" "$uuid"
+    edge_result=0
     run_container "${mounts[@]}" --network host "$image" \
         python -u -m ecovideo.duet_stream --role edge --address 192.168.0.13 --port "$port" --deadline 20 \
         --upstream "$upstream" --large "$large" --small "$small" --wan "$wan" \
         --large-device cuda:0 --small-device cuda:0 --aux-device cuda:0 --chunks 4 \
-        --duet-quantization 0.1 --output "/project/$relative/duet-edge"
-    python3 - "$r/duet-edge/stream.jsonl" <<'PY'
+        --duet-quantization 0.1 --output "/project/$relative/duet-edge" || edge_result=$?
+    if [ "$edge_result" = 0 ]; then
+        python3 - "$r/duet-edge/stream.jsonl" <<'PY' || edge_result=$?
 import json
 from pathlib import Path
 import sys
@@ -108,5 +131,7 @@ if not any(row.get("event") == "discarded" and row["chunk"] == 1 for row in rows
 if not any(row.get("event") == "shared_history_verified" for row in rows):
     raise SystemExit("Missing shared history verification")
 PY
-    printf '%s\n' 0 >"$r/edge-exit"
+    fi
+    printf '%s\n' "$edge_result" >"$r/edge-exit"
+    exit "$edge_result"
 fi
