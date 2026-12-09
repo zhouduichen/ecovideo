@@ -9,8 +9,10 @@ from unittest.mock import patch
 import torch
 
 from ecovideo.benchmark_timing import run_timing
+from ecovideo.bigsmall import BigSmall
 from ecovideo.duet_stream import Channel, play_stream, serve_stream, wait_for_cloud
 from ecovideo.latentduet import encode_residual
+from ecovideo.run import prompt_for_chunk
 from ecovideo.specwm import SpecWM
 
 
@@ -38,6 +40,28 @@ class Backend:
 
 
 class WorkflowStateTest(unittest.TestCase):
+    def test_plan_position_control_uses_the_same_large_and_small_budgets(self):
+        timings = []
+        for plan_at in (0, 6):
+            workflow = BigSmall(fast=True, plan_at=plan_at)
+            history = []
+            large_steps, small_steps = [], []
+            for index in range(7):
+                latent, row = workflow.generate_chunk(Backend(), index, history, "scene")
+                history.append(latent)
+                large_steps.append(row["large_steps"])
+                small_steps.append(row["small_steps"])
+            timings.append(large_steps)
+            self.assertEqual((sum(large_steps), sum(small_steps)), (4, 24))
+        self.assertEqual(timings, [[4, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 4]])
+
+    def test_prompt_schedule_preserves_old_format_and_activates_every_change(self):
+        switches = [{"chunk": 1, "prompt": "second"}, {"chunk": 3, "prompt": "third"}]
+        self.assertEqual([prompt_for_chunk("first", switches, i) for i in range(4)],
+                         ["first", "second", "second", "third"])
+        self.assertEqual(prompt_for_chunk("first", switches[0], 3), "second")
+        self.assertEqual(prompt_for_chunk("first", None, 3), "first")
+
     def test_timing_runs_lookahead_through_a_prompt_switch(self):
         settings = SimpleNamespace(
             chunks=7, seed=42, context_frames=3, prompt="first",

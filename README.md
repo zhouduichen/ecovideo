@@ -121,3 +121,32 @@ correction payload bytes separately from accepted payload bytes.
 Case claims persist across worker launches. To retry a failed case, confirm
 its owner has exited, move its partial output and status to a backup outside
 the run's evaluation directories, then clear its claim before restarting a worker.
+
+## Mechanism ablations
+
+`ecovideo.reproduction` runs a frozen JSON plan with the same model arguments
+as `ecovideo.run`, plus `--plan` and `--worker`. Each plan has frozen
+`thresholds`, video `cases`, `codec_cases` and a `codec_quantizations` list.
+A video case specifies an ID, suite, seed, prompt, chunk count, an ordered
+prompt switch schedule or null, and modes. Every comparison in the case uses
+the same device pair and execution order rotates across cases. A completed
+case becomes visible to other workers after all outputs are written.
+
+- The short prompt suite compares BigSmall Fast's four opening 14B steps with
+  the same four steps placed in the last chunk. It also runs both single
+  models and full BigSmall. VBench source metadata identifies the sampled
+  prompts. CLIP uses the original prompt and generation uses its expansion.
+- The two-switch suite compares one-step and transition-aware SpecWM,
+  plus serial and overlapped execution with the same transition policy.
+  The verifier compares every committed latent and records reused and
+  discarded drafts.
+- `ecovideo.codec_probe` also runs standalone. Repeat `--quantization` to
+  compare multiple steps. Both payloads use the same codec and 14B clean
+  conditioning history. The output includes actual coded bytes and latent
+  reconstruction errors for each chunk and quantization step.
+
+`ecovideo.score_reproduction` scores published videos using CLIP, MUSIQ and
+LPIPS. `ecovideo.report_reproduction --run RUN --plan PLAN` verifies the
+complete run and publishes paired timing, quality and codec measurements.
+Add `--allow-partial` to see progress and available comparisons. The lab
+launch scripts use separate GPU pairs for generation and CPU quality scoring.

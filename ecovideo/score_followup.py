@@ -12,8 +12,9 @@ from .prepare_quality import extract_samples, frame_plan
 from .score_quality import Scorer, publish
 
 
-def score_clip(path, scorer, temporary):
-    summary = read(path / "summary.json")
+def score_clip(path, scorer, temporary, *, summary=None):
+    if summary is None:
+        summary = read(path / "summary.json")
     chunks = summary["chunks"]
     centers, _, indices = frame_plan(chunks)
     if summary["frames"] != 12 * chunks - 3:

@@ -29,12 +29,15 @@ def change_score(previous, current):
 class BigSmall:
     """Allocate the large model to the opening chunk and selective sketches."""
 
-    def __init__(self, fast=False, threshold=0.35, max_skips=2):
+    def __init__(self, fast=False, threshold=0.35, max_skips=2, plan_at=0):
         if not math.isfinite(threshold) or threshold < 0:
             raise ValueError("threshold must be finite and nonnegative")
         if max_skips < 1:
             raise ValueError("max_skips must be at least one")
+        if plan_at < 0 or (plan_at and not fast):
+            raise ValueError("Moving the planning chunk requires fast mode and a nonnegative index")
         self.fast = fast
+        self.plan_at = plan_at
         self.threshold = threshold
         self.max_skips = max_skips
         self._skips = 0
@@ -46,7 +49,8 @@ class BigSmall:
         if index == 0:
             self._skips = 0
             self._sketch_until = -1
-            budget, reason = 4, "opening"
+        if index == self.plan_at:
+            budget, reason = 4, "late_plan" if index else "opening"
         elif self.fast:
             budget, reason = 0, "fast"
         else:

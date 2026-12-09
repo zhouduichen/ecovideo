@@ -8,6 +8,8 @@ from statistics import mean
 from time import monotonic, sleep
 from unittest.mock import patch
 
+from .run import prompt_switches
+
 
 WORKFLOWS = ("small-only", "large-only", "bigsmall-fast", "bigsmall", "specwm", "latentduet")
 
@@ -84,18 +86,23 @@ class Scorer:
     def semantic(self, frames, summary):
         import torch
 
-        switch = summary.get("prompt_switch")
-        texts = [summary["prompt"]] + ([switch["prompt"]] if switch else [])
-        inputs = self.processor(text=texts, images=list(frames), return_tensors="pt", padding=True)
+        switches = prompt_switches(summary.get("prompt_switch"))
+        texts = [summary["prompt"], *(event["prompt"] for event in switches)]
+        inputs = self.processor(text=texts, images=list(frames), return_tensors="pt", padding=True,
+                                truncation=True)
         result = self.clip(**inputs.to(self.device))
         cosine = result.image_embeds.float() @ result.text_embeds.float().T
         indices = torch.arange(len(frames), device=self.device)
-        active_text = (indices >= int(switch["chunk"])).long() if switch else torch.zeros_like(indices)
+        active_text = torch.zeros_like(indices)
+        for text_index, event in enumerate(switches, start=1):
+            active_text[event["chunk"]:] = text_index
         clip_scores = finite_values(cosine[indices, active_text])
         switch_margin = None
-        if switch:
-            start = int(switch["chunk"])
-            switch_margin = finite_values(cosine[start:, 1] - cosine[start:, 0])
+        if switches:
+            start = switches[0]["chunk"]
+            post = indices[start:]
+            active = active_text[start:]
+            switch_margin = finite_values(cosine[post, active] - cosine[post, active - 1])
         return clip_scores, switch_margin
 
     def seam_scores(self, get_frames, switch, boundaries):
@@ -107,6 +114,7 @@ class Scorer:
         left = [index for b in boundaries for index in (b - 1, b - 2, b)]
         right = [index for b in boundaries for index in (b, b - 1, b + 1)]
         distances = finite_values(self.lpips(make_input(left), make_input(right)))
+        switch_chunks = {event["chunk"] for event in prompt_switches(switch)}
         records = []
         for index, boundary in enumerate(boundaries, 1):
             seam, before, after = distances[(index - 1) * 3:index * 3]
@@ -114,7 +122,7 @@ class Scorer:
             records.append({
                 "chunk": index,
                 "frame": boundary,
-                "switch": switch is not None and index == switch["chunk"],
+                "switch": index in switch_chunks,
                 "lpips": seam,
                 "adjacent_lpips": adjacent,
                 "excess_lpips": seam - adjacent,

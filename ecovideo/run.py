@@ -65,7 +65,8 @@ def make_workflow(args, mode):
     if mode in ("bigsmall", "bigsmall-fast"):
         from .bigsmall import BigSmall
 
-        return BigSmall(fast=mode == "bigsmall-fast", threshold=args.bigsmall_threshold)
+        return BigSmall(fast=mode == "bigsmall-fast", threshold=args.bigsmall_threshold,
+                        plan_at=getattr(args, "plan_at", 0))
     if mode == "specwm":
         from .specwm import SpecWM
 
@@ -83,9 +84,17 @@ def make_workflow(args, mode):
     return None
 
 
+def prompt_switches(switch):
+    if isinstance(switch, dict):
+        return (switch,)
+    return switch or ()
+
+
 def prompt_for_chunk(prompt, switch, index):
-    if switch is not None and index >= switch["chunk"]:
-        return switch["prompt"]
+    for event in prompt_switches(switch):
+        if index < event["chunk"]:
+            break
+        prompt = event["prompt"]
     return prompt
 
 
@@ -155,12 +164,16 @@ def run_workflow(args, mode, backend, devices, outputs):
             chunk_log.flush()
 
     generation = perf_counter() - started
-    frames = None if args.skip_video else write_video(outputs / "sample.mp4", backend.decode(history))
+    pixels = None if args.skip_video else backend.decode(history)
+    generated_and_decoded = perf_counter() - started
+    frames = None if pixels is None else write_video(outputs / "sample.mp4", pixels)
     result = {
         "workflow": mode, "seed": args.seed, "prompt": args.prompt,
         "prompt_switch": prompt_switch,
         "chunks": args.chunks, "frames": frames, "context_frames": args.context_frames,
         "generation_seconds": generation, "wall_seconds": perf_counter() - started,
+        "decode_seconds": None if pixels is None else generated_and_decoded - generation,
+        "generation_and_decode_seconds": None if pixels is None else generated_and_decoded,
         "peak_reserved_mib": {
             name: round(torch.cuda.max_memory_reserved(device) / 2**20, 1)
             for name, device in devices.items()
@@ -168,6 +181,9 @@ def run_workflow(args, mode, backend, devices, outputs):
     }
     if mode == "specwm":
         result["spec_refinement"] = "transition" if args.spec_transition_refinement else args.spec_refine_steps
+        result["spec_overlap"] = args.spec_overlap
+    if getattr(args, "plan_at", 0):
+        result["plan_at"] = args.plan_at
     (outputs / "summary.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False), flush=True)
 
