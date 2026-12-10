@@ -6,10 +6,12 @@ import json
 from pathlib import Path
 import re
 from tempfile import mkdtemp
+from time import sleep
 import traceback
 
 from .batch import publish
 from .benchmark_timing import warm_backend
+from .job_lock import job_lock
 from .run import parse_args, prompt_switches, run_workflow
 
 
@@ -25,10 +27,16 @@ MODELS = {
 }
 
 
+def case_context(plan, case, default):
+    context = case.get("context_frames", plan.get("context_frames"))
+    return default if context is None else context
+
+
 def configure(args, plan, case):
     settings = copy(args)
     for field in ("seed", "prompt", "prompt_switch", "chunks"):
         setattr(settings, field, case[field])
+    settings.context_frames = case_context(plan, case, args.context_frames)
     for field in ("bigsmall_threshold", "spec_accept", "spec_reject"):
         setattr(settings, field, plan["thresholds"][field])
     settings.spec_force = None
@@ -54,7 +62,7 @@ def generate_case(case, settings, backend, devices, output, worker, ordinal):
     publish(output / "case.json", {"case": case["id"], "worker": worker, "order": order})
 
 
-def load_jobs(plan):
+def load_jobs(plan, context_frames):
     jobs = [("cases", case) for case in plan["cases"]]
     codecs = [("codec", case) for case in plan["codec_cases"]]
     # Get one codec and one switch observation early while keeping cases paired.
@@ -66,6 +74,9 @@ def load_jobs(plan):
     for kind, case in jobs:
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", case["id"]) or case["chunks"] < 1:
             raise ValueError(f"Invalid case ID or chunk count: {case['id']}")
+        context = case_context(plan, case, context_frames)
+        if type(context) is not int or not 0 <= context <= 18:
+            raise ValueError(f"Context window must be an integer between 0 and 18 in {case['id']}")
         indexes = [event["chunk"] for event in prompt_switches(case["prompt_switch"])]
         if indexes != sorted(set(indexes)) or any(not 1 <= i < case["chunks"] for i in indexes):
             raise ValueError(f"Invalid prompt schedule in {case['id']}")
@@ -73,7 +84,32 @@ def load_jobs(plan):
             modes = case["modes"]
             if not modes or len(set(modes)) != len(modes) or not set(modes) <= MODELS.keys():
                 raise ValueError(f"Invalid workflows in {case['id']}")
+            if "spec-overlap" in modes and "spec-transition" not in modes:
+                raise ValueError(f"SpecWM overlap requires spec-transition in {case['id']}")
     return jobs
+
+
+def generate_job(kind, case, settings, backend, devices, warmed_lengths, plan, worker, ordinal):
+    from .codec_probe import run_probe
+
+    identifier = case["id"]
+    destination = settings.output / kind / identifier
+    staging = Path(mkdtemp(prefix=f"{identifier}-", dir=settings.output / "attempts"))
+    staging.chmod(0o755)
+    output = staging / "result"
+    print(f"{worker} claimed {identifier}", flush=True)
+    if kind == "codec":
+        settings.output = output
+        run_probe(backend, settings, plan["codec_quantizations"], case_id=identifier)
+    else:
+        if settings.chunks not in warmed_lengths:
+            warm_backend(backend, settings)
+            warmed_lengths.add(settings.chunks)
+        output.mkdir()
+        generate_case(case, settings, backend, devices, output, worker, ordinal)
+    output.rename(destination)
+    staging.rmdir()
+    print(f"{worker} completed {identifier}", flush=True)
 
 
 def main(argv=None):
@@ -83,65 +119,52 @@ def main(argv=None):
     options, remaining = parser.parse_known_args(argv)
     args = parse_args(remaining, require_workflow=False)
     plan = json.loads(options.plan.read_text(encoding="utf-8"))
-    jobs = load_jobs(plan)
+    pending = list(enumerate(load_jobs(plan, args.context_frames)))
 
     import torch
     from .backend import Backend
-    from .codec_probe import run_probe
 
     models = {"large": args.large, "small": args.small, "wan": args.wan}
     devices = {"large": args.large_device, "small": args.small_device, "aux": args.aux_device}
-    for name in ("cases", "codec", "claims", "attempts"):
+    for name in ("cases", "codec", "job-locks", "attempts"):
         (args.output / name).mkdir(parents=True, exist_ok=True)
 
     backend = None
     warmed_lengths = set()
     failed = False
-    for ordinal, (kind, case) in enumerate(jobs):
-        identifier = case["id"]
-        destination = args.output / kind / identifier
-        claim = args.output / "claims" / identifier
-        if destination.exists():
-            continue
-        try:
-            claim.symlink_to(options.worker)
-        except FileExistsError:
-            continue
-        try:
+    while pending:
+        busy = []
+        for ordinal, (kind, case) in pending:
+            identifier = case["id"]
+            destination = args.output / kind / identifier
             if destination.exists():
                 continue
-            staging = Path(mkdtemp(prefix=f"{identifier}-", dir=args.output / "attempts"))
-            staging.chmod(0o755)
-            output = staging / "result"
-            print(f"{options.worker} claimed {identifier}", flush=True)
-            settings = configure(args, plan, case)
-            if backend is None:
-                backend = Backend(args.upstream, models, devices, settings.seed,
-                                  context_frames=settings.context_frames)
-            backend.seed = settings.seed
-            if kind == "codec":
-                settings.output = output
-                run_probe(backend, settings, plan["codec_quantizations"], case_id=identifier)
-            else:
-                if settings.chunks not in warmed_lengths:
-                    warm_backend(backend, settings)
-                    warmed_lengths.add(settings.chunks)
-                output.mkdir()
-                generate_case(case, settings, backend, devices, output, options.worker, ordinal)
-            output.rename(destination)
-            staging.rmdir()
-            print(f"{options.worker} completed {identifier}", flush=True)
-        except Exception:
-            failed = True
-            traceback.print_exc()
-            # Release failed jobs so the other worker can retry the paired case.
-            if backend is None:
-                raise
-            for device in set(devices.values()):
-                with torch.cuda.device(device):
-                    torch.cuda.empty_cache()
-        finally:
-            claim.unlink()
+            with job_lock(args.output / "job-locks" / identifier) as acquired:
+                if not acquired:
+                    busy.append((ordinal, (kind, case)))
+                    continue
+                if destination.exists():
+                    continue
+                settings = configure(args, plan, case)
+                if backend is None or backend.context_frames != settings.context_frames:
+                    backend = None
+                    backend = Backend(args.upstream, models, devices, settings.seed,
+                                      context_frames=settings.context_frames)
+                    warmed_lengths.clear()
+                backend.seed = settings.seed
+                try:
+                    generate_job(kind, case, settings, backend, devices, warmed_lengths, plan,
+                                 options.worker, ordinal)
+                except Exception:
+                    failed = True
+                    traceback.print_exc()
+                    # Another worker can retry a failed job after this lock closes.
+                    for device in set(devices.values()):
+                        with torch.cuda.device(device):
+                            torch.cuda.empty_cache()
+        pending = busy
+        if pending:
+            sleep(5)
     if failed:
         raise SystemExit(1)
 

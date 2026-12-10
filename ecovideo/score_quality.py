@@ -8,6 +8,7 @@ from statistics import mean
 from time import monotonic, sleep
 from unittest.mock import patch
 
+from .job_lock import job_lock
 from .run import prompt_switches
 
 
@@ -181,10 +182,11 @@ class Scorer:
 
 def run(args):
     completed = args.output / "quality"
-    claims = args.output / "quality-claims"
+    locks = args.output / "quality-locks"
     completed.mkdir(parents=True, exist_ok=True)
-    claims.mkdir(parents=True, exist_ok=True)
-    cases = sorted(path.name for path in (args.source / "evaluation").iterdir() if path.is_dir())
+    locks.mkdir(parents=True, exist_ok=True)
+    evaluation = args.source / "evaluation"
+    cases = sorted(path.name for path in evaluation.iterdir() if path.is_dir())
     if not cases:
         raise RuntimeError("paired run contains no evaluation cases")
     scorer = None
@@ -196,30 +198,26 @@ def run(args):
             prepared = args.output / "prepared" / case
             result = completed / f"{case}.json"
             ready = (prepared / "ready.json").is_file()
-            if result.exists() or (not ready and not finished_preparation):
+            if result.is_file() or (not ready and not finished_preparation):
                 continue
-            claim = claims / case
-            if claim.is_symlink():
-                continue
-            if ready and scorer is None:
-                scorer = Scorer(args)
-            try:
-                claim.symlink_to(args.worker)
-            except FileExistsError:
-                continue
-            record = {"case": case, "worker": args.worker, "status": "failed"}
-            try:
-                if not ready:
-                    raise RuntimeError("paired frame preparation did not complete")
-                videos = {}
-                for mode in WORKFLOWS:
-                    summary_path = args.source / "evaluation" / case / mode / "summary.json"
-                    summary = json.loads(summary_path.read_text(encoding="utf-8"))
-                    videos[mode] = scorer.score(prepared / f"{mode}.npz", summary)
-                record.update(status="complete", videos=videos)
-            except Exception as exc:
-                record["error"] = f"{type(exc).__name__}: {exc}"
-            publish(result, record)
+            with job_lock(locks / case) as acquired:
+                if not acquired or result.is_file():
+                    continue
+                if ready and scorer is None:
+                    scorer = Scorer(args)
+                record = {"case": case, "worker": args.worker, "status": "failed"}
+                try:
+                    if not ready:
+                        raise RuntimeError("paired frame preparation did not complete")
+                    videos = {}
+                    for mode in WORKFLOWS:
+                        summary_path = evaluation / case / mode / "summary.json"
+                        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                        videos[mode] = scorer.score(prepared / f"{mode}.npz", summary)
+                    record.update(status="complete", videos=videos)
+                except Exception as exc:
+                    record["error"] = f"{type(exc).__name__}: {exc}"
+                publish(result, record)
             print(f"{args.worker} {case}: {record['status']}", flush=True)
             attempts += 1
             if attempts == 1 and ready and record["status"] != "complete":
@@ -228,10 +226,10 @@ def run(args):
             if args.max_cases and attempts >= args.max_cases:
                 return
 
-        if all((claims / case).is_symlink() or (completed / f"{case}.json").exists() for case in cases):
+        if all((completed / f"{case}.json").is_file() for case in cases):
             return
         if monotonic() >= deadline:
-            raise TimeoutError("timed out waiting for prepared frame cases")
+            raise TimeoutError("timed out waiting for prepared frames or active scoring cases")
         sleep(5)
 
 

@@ -9,7 +9,8 @@ from statistics import mean, median
 
 from .batch import publish
 from .report_evaluation import QUALITY, clustered_deltas
-from .run import prompt_for_chunk
+from .run import prompt_for_chunk, prompt_switches
+from .verify_specwm import verify_lookahead
 
 
 CONTRASTS = {
@@ -55,7 +56,7 @@ def finite(value, label, *, positive=False):
 def switch_indices(case):
     active = case["prompt"]
     indices = set()
-    for switch in case.get("prompt_switch") or []:
+    for switch in prompt_switches(case.get("prompt_switch")):
         if switch["prompt"] != active:
             indices.add(switch["chunk"])
             active = switch["prompt"]
@@ -131,6 +132,8 @@ def verify_budgets(mode, rows, case, thresholds):
 
 
 def validate_case(path, case, thresholds, context_frames=None):
+    if "spec-overlap" in case["modes"] and "spec-transition" not in case["modes"]:
+        raise ValueError(f"Missing serial SpecWM control at {path}")
     manifest = read(path / "case.json")
     if manifest["case"] != case["id"] or Counter(manifest["order"]) != Counter(case["modes"]):
         raise ValueError(f"Bad manifest pairing at {path}")
@@ -145,7 +148,7 @@ def validate_case(path, case, thresholds, context_frames=None):
         if summary["workflow"] != workflow:
             raise ValueError(f"Wrong workflow implementation at {folder}")
         contexts.add(summary["context_frames"])
-        if mode == "planner-late" and summary.get("plan_at") != case["chunks"] - 1:
+        if mode == "planner-late" and summary.get("plan_at", 0) != case["chunks"] - 1:
             raise ValueError(f"Wrong late-planning placement at {folder}")
         if mode.startswith("spec-"):
             refinement = 1 if mode == "spec-fixed" else "transition"
@@ -170,6 +173,10 @@ def validate_case(path, case, thresholds, context_frames=None):
             for key in ("latent_sha256", "route", "refine_steps", "large_steps"):
                 if left.get(key) is None or left[key] != right.get(key):
                     raise ValueError(f"Serial/overlap {key} mismatch at {path}, chunk {left['chunk']}")
+        try:
+            verify_lookahead(overlap)
+        except RuntimeError as exc:
+            raise ValueError(f"{exc} in {path / 'spec-overlap'}") from exc
         results["spec-overlap"].update({
             "matching_commits": len(overlap),
             "reused_drafts": sum(bool(row.get("draft_reused")) for row in overlap),

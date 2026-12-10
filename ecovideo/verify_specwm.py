@@ -6,12 +6,26 @@ import json
 from .run import parse_args, run_workflow
 
 
+def verify_lookahead(rows):
+    previous_lookahead = None
+    for index, row in enumerate(rows):
+        reused = previous_lookahead == "retained"
+        if row.get("draft_reused", False) is not reused:
+            raise RuntimeError(f"Unexpected draft reuse at chunk {index}")
+        route = row["route"]
+        lookahead = None
+        if index + 1 < len(rows) and route != "target-only":
+            lookahead = "retained" if route == "accept" else "discarded"
+        if row.get("lookahead") != lookahead:
+            raise RuntimeError(f"Unexpected lookahead disposition at chunk {index}")
+        previous_lookahead = lookahead
+
+
 def verify_commits(args, serial, overlapped):
     if len(serial) != args.chunks or len(overlapped) != args.chunks:
         raise RuntimeError("Both runs must commit every chunk")
     committed_fields = ("chunk", "latent_sha256", "route", "refine_steps", "large_steps")
     transition = 0
-    previous_lookahead = None
     for index, (reference, actual) in enumerate(zip(serial, overlapped)):
         if any(reference[key] != actual[key] for key in committed_fields):
             raise RuntimeError(f"Serial and overlapped commits differ at chunk {index}")
@@ -29,14 +43,7 @@ def verify_commits(args, serial, overlapped):
         budgets = {"accept": 1, "refine": 1 if refinement == 1 else 1 + refinement, "reject": 5, "target-only": 4}
         if (actual["refine_steps"], actual["large_steps"]) != (refinement, budgets[route]):
             raise RuntimeError(f"Unexpected target denoising budget at chunk {index}")
-        if actual.get("draft_reused", False) != (previous_lookahead == "retained"):
-            raise RuntimeError(f"Unexpected draft reuse at chunk {index}")
-        lookahead = None
-        if index + 1 < args.chunks and route != "target-only":
-            lookahead = "retained" if route == "accept" else "discarded"
-        if actual.get("lookahead") != lookahead:
-            raise RuntimeError(f"Unexpected lookahead disposition at chunk {index}")
-        previous_lookahead = lookahead
+    verify_lookahead(overlapped)
     return {
         "matching_chunks": args.chunks,
         "routes": [row["route"] for row in overlapped],

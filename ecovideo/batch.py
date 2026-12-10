@@ -72,7 +72,9 @@ def evaluate(args, suite, backend, devices, worker):
     settings.spec_force = None
     settings.bigsmall_threshold = thresholds["bigsmall_threshold"]
     claims = args.output / "claims"
+    statuses = args.output / "case-status"
     claims.mkdir(exist_ok=True)
+    statuses.mkdir(exist_ok=True)
     completed = []
     failed = []
     for index, case in enumerate(suite["evaluation"], start=1):
@@ -83,7 +85,7 @@ def evaluate(args, suite, backend, devices, worker):
                 claim.symlink_to(worker)
             except FileExistsError:
                 continue
-            status = args.output / "case-status" / f"{identifier}.json"
+            status = statuses / f"{identifier}.json"
             print(f"{worker} claimed {identifier}", flush=True)
             backend.seed = settings.seed = seed
             settings.prompt = case["prompt"]
